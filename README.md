@@ -5,12 +5,12 @@ A chat assistant for employees and managers. It answers HR policy questions from
 > "Can I carry forward my casual leave?" → answered from the handbook, citing `[leave-carry-forward]`.
 > "Then apply for a half day on 15 Dec." → the agent finds the leave type and prepares `apply_leave`, the UI asks **Approve / Decline**, and only then does the request reach Horilla.
 
-**Status:** milestone 1 is done (backend agent, MCP tools, handbook search, approval step and streaming API, with 12 offline tests). The Next.js UI, evals and deployment are next; see [Roadmap](#roadmap).
+**Status:** the backend (agent, MCP tools, handbook search, approval step, streaming API) and the Next.js chat UI are done, with offline tests for both. Per-user login, evals and deployment are next; see [Roadmap](#roadmap).
 
 ## Architecture
 
 ```
-Next.js chat UI (next)
+Next.js chat UI  (streaming text, tool activity, citation badges, Approve / Decline card)
     │  SSE: text deltas, tool calls, confirmation requests
     ▼
 FastAPI  ──►  LangGraph agent ──► Claude (Anthropic SDK, streaming, tool use)
@@ -50,7 +50,16 @@ copy .env.example .env        # then set ANTHROPIC_API_KEY
 
 The API starts horilla-mcp as a subprocess, so Horilla must be running (see the horilla-mcp README, section 4).
 
-Try it from a second terminal:
+Then start the UI in a second terminal and open http://localhost:3000:
+
+```powershell
+cd frontend
+npm install
+copy .env.example .env.local  # points the UI at http://127.0.0.1:8100
+npm run dev
+```
+
+Or talk to the API directly:
 
 ```powershell
 curl.exe -N -X POST http://127.0.0.1:8100/api/chat -H "Content-Type: application/json" `
@@ -89,15 +98,18 @@ Events (`data: {json}`): `thread`, `text`, `tool_start`, `tool_end`, `tool_skipp
 ```powershell
 cd backend
 .venv\Scripts\python -m pytest -q
+cd ..rontend
+npm test; npm run typecheck; npm run lint
 ```
 
-The tests are offline and cost nothing. A scripted fake Claude drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit and error handling. The tool classification is checked against the real horilla-mcp server in process, and the SSE API is checked too.
+The tests are offline and cost nothing. A scripted fake Claude drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit and error handling. The tool classification is checked against the real horilla-mcp server in process, and the SSE API is checked too. The frontend tests cover the event reducer (streaming, tool status, confirm and decline, retry, errors), citation parsing and the SSE parser.
 
 ## Roadmap
 
 - [x] Agent graph with Claude streaming, MCP tools, handbook search and the approval gate
 - [x] SSE API and offline tests
-- [ ] Next.js chat UI: streaming text, tool activity, Approve / Decline card, login
+- [x] Next.js chat UI: streaming text, tool activity, citation badges, Approve / Decline card, backend status
+- [ ] Login
 - [ ] Per-user Horilla sessions (today one configured user; next, login maps to that user's Horilla credentials)
 - [ ] pgvector retriever with embeddings in place of keyword search
 - [ ] Evals: groundedness of policy answers and correct tool choice; Langfuse tracing
@@ -116,4 +128,9 @@ backend/
     api.py                    FastAPI SSE endpoints, startup wiring
     config.py                 settings from env / .env
   tests/test_agent.py
+frontend/
+  src/lib/chat.ts             chat state and the reducer for SSE events
+  src/lib/api.ts              fetch + SSE parsing
+  src/components/             Chat, Transcript, ConfirmCard, Markdown
+  tests/chat.test.ts
 ```
