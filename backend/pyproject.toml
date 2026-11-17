@@ -1,0 +1,25 @@
+[project]
+name = "hr-assistant"
+version = "0.1.0"
+description = "HR assistant agent: Claude + LangGraph over the Horilla HRMS MCP server, with a policy handbook"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=2.9",
+    "langgraph>=1.2",
+    "mcp>=2.3,<3",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "anyio>=4", "httpx>=0.28"]
+
+[project.scripts]
+hr-assistant = "hr_assistant.api:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
