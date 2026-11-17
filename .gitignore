@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 node_modules/
 .next/
+backend/data/settings.json
+backend/data/settings.tmp

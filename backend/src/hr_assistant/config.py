@@ -38,6 +38,7 @@ class Settings:
     max_tokens: int = 64000
     max_agent_steps: int = 12
     handbook_path: Path = BACKEND_DIR / "data" / "handbook.md"
+    settings_path: Path = BACKEND_DIR / "data" / "settings.json"  # models + provider keys (UI Settings)
     mcp_command: str = field(default_factory=_default_mcp_command)
     mcp_env: dict[str, str] = field(default_factory=dict)
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:3000"])
@@ -51,6 +52,8 @@ class Settings:
         s.mcp_command = os.environ.get("HORILLA_MCP_COMMAND", s.mcp_command)
         if path := os.environ.get("HANDBOOK_PATH"):
             s.handbook_path = Path(path)
+        if path := os.environ.get("SETTINGS_PATH"):
+            s.settings_path = Path(path)
         # Optional: pass Horilla credentials through to the MCP server. If unset,
         # horilla-mcp falls back to its own .env file.
         for key in ("HORILLA_URL", "HORILLA_USERNAME", "HORILLA_PASSWORD"):

@@ -65,6 +65,7 @@ export function Transcript({ turns, busy }: { turns: Turn[]; busy: boolean }) {
                 <Markdown key={j} text={g.text} />
               ),
             )}
+            {turn.model && <p className="text-xs text-zinc-400 dark:text-zinc-500">{turn.model}</p>}
             {turn.error && (
               <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
                 {turn.error}

@@ -1,10 +1,11 @@
 [project]
 name = "hr-assistant"
 version = "0.1.0"
-description = "HR assistant agent: Claude + LangGraph over the Horilla HRMS MCP server, with a policy handbook"
+description = "HR assistant agent: LangGraph over the Horilla HRMS MCP server, with a policy handbook; Claude or any aisuite provider, picked per message"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=2.9",
+    "aisuite[openai,gemini,groq,mistral]>=0.2,<0.3",  # non-Claude providers (Claude uses the Anthropic SDK)
     "langgraph>=1.2",
     "mcp>=2.3,<3",
     "fastapi>=0.115",

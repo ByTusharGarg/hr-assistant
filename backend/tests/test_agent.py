@@ -36,9 +36,11 @@ class FakeModel:
     def __init__(self, *turns):
         self.turns = list(turns)
         self.seen: list[list[dict]] = []
+        self.model_ids: list[str | None] = []
 
-    async def __call__(self, system, messages, tools, emit):
+    async def __call__(self, system, messages, tools, emit, model_id=None):
         self.seen.append(json.loads(json.dumps(messages)))
+        self.model_ids.append(model_id)
         content = self.turns.pop(0)
         for block in content:
             if block["type"] == "text":
@@ -163,7 +165,7 @@ async def test_confirm_without_pending_action(retriever):
 
 
 async def test_unexpected_failure_becomes_error_event(retriever):
-    async def broken(*_):
+    async def broken(*_, **__):
         raise RuntimeError("boom")
     agent, _ = await make_agent(broken, retriever)
     events = await collect(agent.chat("th6", "hi"))
@@ -207,3 +209,13 @@ async def test_api_streams_sse_events(retriever):
     assert r.headers["content-type"].startswith("text/event-stream")
     assert events[0] == {"type": "thread", "thread_id": "abc"}
     assert {"type": "text", "text": "Hello!"} in events and events[-1] == {"type": "done"}
+
+
+async def test_model_id_is_used_per_message_and_for_the_confirmed_continuation(retriever):
+    model = FakeModel([text("Hi")], [tool_use("t1", "apply_leave", {"leave_type_id": 1, "start_date": "2026-12-15"})],
+                      [text("Applied.")])
+    agent, _ = await make_agent(model, retriever)
+    await collect(agent.chat("th7", "hello", model_id="claude-opus-5-5"))
+    await collect(agent.chat("th7", "apply", model_id="gpt"))
+    await collect(agent.confirm("th7", approved=True))
+    assert model.model_ids == ["claude-opus-5-5", "gpt", "gpt"]

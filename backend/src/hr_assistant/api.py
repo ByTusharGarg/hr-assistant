@@ -1,11 +1,14 @@
 """HTTP API: chat with the agent over Server-Sent Events.
 
-POST /api/chat                      {"message": "...", "thread_id": optional}
+POST /api/chat                      {"message": "...", "thread_id"?, "model_id"?}
 POST /api/chat/{thread_id}/confirm  {"approved": true|false}
+GET  /api/settings                  providers (without secrets) and models
+PUT  /api/settings                  save providers, keys and models
 GET  /api/health
 
-Both chat endpoints stream `data: <json>` events: thread, text, tool_start, tool_end,
-tool_skipped, confirm (an action awaits approval), retry, error, done.
+Both chat endpoints stream `data: <json>` events: thread, model (which model is
+answering), text, tool_start, tool_end, tool_skipped, confirm (an action awaits
+approval), retry, error, done.
 """
 
 from __future__ import annotations
@@ -16,21 +19,24 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from mcp import Client, StdioServerParameters
 from pydantic import BaseModel, Field
 
-from .agent import Agent, ClaudeModel
+from .agent import Agent
 from .config import Settings
 from .handbook import KeywordRetriever
+from .llm import ModelRouter
+from .models import SettingsError, SettingsStore, default_settings
 from .tools import ToolBox
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     thread_id: str | None = Field(default=None, max_length=64)
+    model_id: str | None = Field(default=None, max_length=64)
 
 
 class ConfirmRequest(BaseModel):
@@ -45,10 +51,12 @@ def _sse(events: AsyncIterator[dict]) -> StreamingResponse:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def create_app(settings: Settings | None = None, agent: Agent | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, agent: Agent | None = None,
+               store: SettingsStore | None = None) -> FastAPI:
     """Pass `agent` to skip startup wiring (tests); otherwise the app starts horilla-mcp
     as a subprocess, loads the handbook and builds the agent on startup."""
     settings = settings or Settings.from_env()
+    store = store or SettingsStore(settings.settings_path, default_settings(settings.model, settings.effort))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -60,20 +68,32 @@ def create_app(settings: Settings | None = None, agent: Agent | None = None) -> 
                 mcp = await stack.enter_async_context(Client(params))
                 retriever = KeywordRetriever.from_file(settings.handbook_path)
                 toolbox = await ToolBox(mcp, retriever).load()
-                app.state.agent = Agent(ClaudeModel(settings), toolbox, settings)
+                app.state.agent = Agent(ModelRouter(store, settings), toolbox, settings)
             yield
 
     app = FastAPI(title="HR Assistant", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
-                       allow_methods=["GET", "POST"], allow_headers=["*"])
+                       allow_methods=["GET", "POST", "PUT"], allow_headers=["*"])
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "model": settings.model}
+        default = store.get_model(None)
+        return {"ok": True, "model": default.label if default else None}
+
+    @app.get("/api/settings")
+    async def get_settings():
+        return store.public()
+
+    @app.put("/api/settings")
+    async def put_settings(payload: dict = Body(...)):
+        try:
+            return store.update(payload)
+        except SettingsError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
 
     @app.post("/api/chat")
     async def chat(req: ChatRequest):
-        return _sse(app.state.agent.chat(req.thread_id, req.message))
+        return _sse(app.state.agent.chat(req.thread_id, req.message, req.model_id))
 
     @app.post("/api/chat/{thread_id}/confirm")
     async def confirm(thread_id: str, req: ConfirmRequest):

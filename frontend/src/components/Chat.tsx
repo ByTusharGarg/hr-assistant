@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useReducer, useRef, useState } from "react";
 import { chatReducer, initialState, type ServerEvent } from "@/lib/chat";
-import { API_URL, confirmActions, health, sendMessage } from "@/lib/api";
+import { API_URL, confirmActions, getSettings, sendMessage } from "@/lib/api";
+import { pickModel, type SettingsData } from "@/lib/settings";
 import { ConfirmCard } from "./ConfirmCard";
 import { Transcript } from "./Transcript";
 
@@ -13,29 +15,61 @@ const SUGGESTIONS = [
   "Show my team's leave requests waiting for approval",
 ];
 
-type Health = { state: "checking" } | { state: "up"; model: string } | { state: "down" };
+const MODEL_KEY = "hr-assistant:model";
+
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(MODEL_KEY);
+  } catch {
+    return null;
+  }
+}
+
+type Status = { state: "checking" } | { state: "up"; settings: SettingsData } | { state: "down" };
 
 export function Chat() {
   const [state, dispatch] = useReducer(chatReducer, initialState);
   const [draft, setDraft] = useState("");
-  const [status, setStatus] = useState<Health>({ state: "checking" });
+  const [status, setStatus] = useState<Status>({ state: "checking" });
+  const [modelId, setModelId] = useState<string | null>(null);
   const stateRef = useRef(state);
+  const modelRef = useRef(modelId);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     stateRef.current = state;
-  }, [state]);
+    modelRef.current = modelId;
+  }, [state, modelId]);
 
+  // Load the configured models. This effect also re-runs when the user comes back
+  // from the Settings page, so the picker reflects any changes made there.
   useEffect(() => {
-    health()
-      .then((h) => setStatus({ state: "up", model: h.model }))
-      .catch(() => setStatus({ state: "down" }));
+    let live = true;
+    getSettings()
+      .then((settings) => {
+        if (!live) return;
+        setStatus({ state: "up", settings });
+        setModelId((current) => pickModel(settings, current ?? remembered()));
+      })
+      .catch(() => live && setStatus({ state: "down" }));
+    return () => {
+      live = false;
+    };
   }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [state.turns, state.pending]);
+
+  function chooseModel(id: string) {
+    setModelId(id);
+    try {
+      localStorage.setItem(MODEL_KEY, id);
+    } catch {
+      // storage unavailable: the choice still applies for this session
+    }
+  }
 
   /** Feed a stream of server events into the reducer; report a dropped connection. */
   async function consume(events: AsyncGenerator<ServerEvent>) {
@@ -67,7 +101,7 @@ export function Chat() {
       await consume(confirmActions(threadId, false));
     }
     dispatch({ type: "send", text: message });
-    await consume(sendMessage(message, stateRef.current.threadId ?? threadId));
+    await consume(sendMessage(message, stateRef.current.threadId ?? threadId, modelRef.current));
     inputRef.current?.focus();
   }
 
@@ -80,10 +114,13 @@ export function Chat() {
   }
 
   const empty = state.turns.length === 0;
+  const models = status.state === "up" ? status.settings.models : [];
+  const selected = models.find((m) => m.id === modelId);
+  const noUsableModel = status.state === "up" && !models.some((m) => m.available);
 
   return (
     <div className="flex h-dvh flex-col">
-      <header className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+      <header className="flex items-center justify-between gap-3 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <div>
           <h1 className="text-base font-semibold">HR Assistant</h1>
           <p className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -93,23 +130,40 @@ export function Chat() {
                 status.state === "up" ? "bg-emerald-500" : status.state === "down" ? "bg-red-500" : "bg-zinc-400"
               }`}
             />
-            {status.state === "up" && `Connected · ${status.model}`}
+            {status.state === "up" && "Connected"}
             {status.state === "down" && "Backend offline"}
             {status.state === "checking" && "Connecting…"}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => dispatch({ type: "reset" })}
-          disabled={state.busy || empty}
-          className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
-        >
-          New chat
-        </button>
+        <div className="flex items-center gap-2">
+          <Link
+            href="/settings"
+            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+          >
+            Settings
+          </Link>
+          <button
+            type="button"
+            onClick={() => dispatch({ type: "reset" })}
+            disabled={state.busy || empty}
+            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+          >
+            New chat
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
+          {noUsableModel && (
+            <p className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:ring-amber-900">
+              No model has an API key yet.{" "}
+              <Link href="/settings" className="font-medium underline">
+                Add one in Settings
+              </Link>{" "}
+              to start chatting.
+            </p>
+          )}
           {empty ? (
             <div className="mt-[12vh] flex flex-col items-center gap-6 text-center">
               <div>
@@ -143,38 +197,60 @@ export function Chat() {
 
       <footer className="border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <form
-          className="mx-auto flex max-w-3xl items-end gap-2"
+          className="mx-auto flex max-w-3xl flex-col gap-2"
           onSubmit={(e) => {
             e.preventDefault();
             send(draft);
           }}
         >
-          <label htmlFor="message" className="sr-only">
-            Message
-          </label>
-          <textarea
-            id="message"
-            ref={inputRef}
-            rows={1}
-            value={draft}
-            maxLength={4000}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                send(draft);
+          <div className="flex items-end gap-2">
+            <label htmlFor="message" className="sr-only">
+              Message
+            </label>
+            <textarea
+              id="message"
+              ref={inputRef}
+              rows={1}
+              value={draft}
+              maxLength={4000}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  send(draft);
+                }
+              }}
+              placeholder={
+                state.pending ? "Or type a reply (this declines the pending action)…" : "Ask about leave, holidays, policy…"
               }
-            }}
-            placeholder={state.pending ? "Or type a reply (this declines the pending action)…" : "Ask about leave, holidays, policy…"}
-            className="field-sizing-content max-h-40 min-h-11 flex-1 resize-none rounded-xl bg-zinc-100 px-4 py-2.5 outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900"
-          />
-          <button
-            type="submit"
-            disabled={state.busy || !draft.trim()}
-            className="h-11 rounded-xl bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-40"
-          >
-            Send
-          </button>
+              className="field-sizing-content max-h-40 min-h-11 flex-1 resize-none rounded-xl bg-zinc-100 px-4 py-2.5 outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900"
+            />
+            <button
+              type="submit"
+              disabled={state.busy || !draft.trim() || !selected?.available}
+              className="h-11 rounded-xl bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+            >
+              Send
+            </button>
+          </div>
+          {models.length > 0 && (
+            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+              <label htmlFor="model">Model for this message</label>
+              <select
+                id="model"
+                value={modelId ?? ""}
+                onChange={(e) => chooseModel(e.target.value)}
+                className="max-w-[60%] rounded-md bg-zinc-100 px-2 py-1 text-zinc-800 outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                {models.map((m) => (
+                  <option key={m.id} value={m.id} disabled={!m.available}>
+                    {m.label}
+                    {m.available ? "" : " (no API key)"}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </form>
       </footer>
     </div>

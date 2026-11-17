@@ -1,4 +1,5 @@
 import type { ServerEvent } from "./chat";
+import type { SettingsData, SettingsUpdate } from "./settings";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8100").replace(/\/$/, "");
 
@@ -37,8 +38,12 @@ async function* post(path: string, body: unknown): AsyncGenerator<ServerEvent> {
   yield* parseSSE(res.body);
 }
 
-export function sendMessage(message: string, threadId: string | null) {
-  return post("/api/chat", threadId ? { message, thread_id: threadId } : { message });
+export function sendMessage(message: string, threadId: string | null, modelId: string | null) {
+  return post("/api/chat", {
+    message,
+    ...(threadId ? { thread_id: threadId } : {}),
+    ...(modelId ? { model_id: modelId } : {}),
+  });
 }
 
 export function confirmActions(threadId: string, approved: boolean) {
@@ -48,5 +53,25 @@ export function confirmActions(threadId: string, approved: boolean) {
 export async function health(): Promise<{ ok: boolean; model: string }> {
   const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(String(res.status));
+  return res.json();
+}
+
+export async function getSettings(): Promise<SettingsData> {
+  const res = await fetch(`${API_URL}/api/settings`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Could not load settings (${res.status})`);
+  return res.json();
+}
+
+/** Save settings; throws with the server's message when it rejects them. */
+export async function saveSettings(update: SettingsUpdate): Promise<SettingsData> {
+  const res = await fetch(`${API_URL}/api/settings`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(update),
+  });
+  if (!res.ok) {
+    const detail = await res.json().then((b) => b?.detail, () => null);
+    throw new Error(typeof detail === "string" ? detail : `Could not save settings (${res.status})`);
+  }
   return res.json();
 }

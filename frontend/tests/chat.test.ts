@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatReducer, describeInput, initialState, linkCitations, type ChatState, type ServerEvent } from "../src/lib/chat.ts";
 import { parseSSE } from "../src/lib/api.ts";
+import { pickModel, slugify } from "../src/lib/settings.ts";
 
 function play(state: ChatState, ...events: ServerEvent[]): ChatState {
   return events.reduce((s, event) => chatReducer(s, { type: "event", event }), state);
@@ -93,4 +94,26 @@ test("parseSSE handles events split across chunks", async () => {
   const events = [];
   for await (const e of parseSSE(body)) events.push(e);
   assert.deepEqual(events, [{ type: "thread", thread_id: "t" }, { type: "text", text: "hé" }, { type: "done" }]);
+});
+
+test("the model event labels the assistant turn", () => {
+  let s = chatReducer(initialState, { type: "send", text: "hi" });
+  s = play(s, { type: "model", model_id: "gpt", label: "GPT-5" }, { type: "text", text: "Hello" });
+  assert.deepEqual(s.turns[1], { role: "assistant", parts: [{ kind: "text", text: "Hello" }], model: "GPT-5" });
+});
+
+test("pickModel keeps a remembered model only while it exists", () => {
+  const settings = {
+    providers: [],
+    efforts: [],
+    default_model: "opus",
+    models: [
+      { id: "opus", label: "Opus", provider: "anthropic", model: "claude-opus-5-5", effort: null, available: true },
+      { id: "gpt", label: "GPT", provider: "openai", model: "gpt-5", effort: null, available: false },
+    ],
+  };
+  assert.equal(pickModel(settings, "gpt"), "gpt");
+  assert.equal(pickModel(settings, "deleted"), "opus");
+  assert.equal(pickModel(settings, null), "opus");
+  assert.equal(slugify("openai-GPT 5 (mini)"), "openai-gpt-5-mini");
 });

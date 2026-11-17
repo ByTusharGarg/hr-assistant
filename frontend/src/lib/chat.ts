@@ -5,6 +5,7 @@ export type Action = { id: string; name: string; input: Record<string, unknown> 
 
 export type ServerEvent =
   | { type: "thread"; thread_id: string }
+  | { type: "model"; model_id: string; label: string }
   | { type: "text"; text: string }
   | { type: "tool_start"; id: string; name: string; input: Record<string, unknown> }
   | { type: "tool_end"; id: string; name: string; is_error: boolean }
@@ -19,9 +20,8 @@ export type Part =
   | { kind: "text"; text: string }
   | { kind: "tool"; id: string; name: string; input?: Record<string, unknown>; status: ToolStatus };
 
-export type Turn =
-  | { role: "user"; text: string }
-  | { role: "assistant"; parts: Part[]; error?: string };
+export type AssistantTurn = { role: "assistant"; parts: Part[]; error?: string; model?: string };
+export type Turn = { role: "user"; text: string } | AssistantTurn;
 
 export type ChatState = {
   threadId: string | null;
@@ -40,14 +40,10 @@ export type ChatAction =
 export const initialState: ChatState = { threadId: null, turns: [], pending: null, busy: false };
 
 /** Apply `fn` to the assistant turn being streamed, creating one if the last turn is the user's. */
-function withAssistant(turns: Turn[], fn: (parts: Part[], error?: string) => { parts: Part[]; error?: string }): Turn[] {
+function withAssistant(turns: Turn[], fn: (turn: AssistantTurn) => AssistantTurn): Turn[] {
   const last = turns[turns.length - 1];
-  const build = ({ parts, error }: { parts: Part[]; error?: string }): Turn =>
-    error === undefined ? { role: "assistant", parts } : { role: "assistant", parts, error };
-  if (last?.role === "assistant") {
-    return [...turns.slice(0, -1), build(fn(last.parts, last.error))];
-  }
-  return [...turns, build(fn([]))];
+  if (last?.role === "assistant") return [...turns.slice(0, -1), fn(last)];
+  return [...turns, fn({ role: "assistant", parts: [] })];
 }
 
 function setToolStatus(parts: Part[], id: string, name: string, status: ToolStatus): Part[] {
@@ -58,57 +54,41 @@ function setToolStatus(parts: Part[], id: string, name: string, status: ToolStat
 }
 
 export function reduceEvent(state: ChatState, e: ServerEvent): ChatState {
+  const update = (fn: (turn: AssistantTurn) => AssistantTurn) => ({ ...state, turns: withAssistant(state.turns, fn) });
   switch (e.type) {
     case "thread":
       return { ...state, threadId: e.thread_id };
+    case "model":
+      return update((t) => ({ ...t, model: e.label }));
     case "text":
-      return {
-        ...state,
-        turns: withAssistant(state.turns, (parts, error) => {
-          const last = parts[parts.length - 1];
-          if (last?.kind === "text") {
-            return { parts: [...parts.slice(0, -1), { kind: "text", text: last.text + e.text }], error };
-          }
-          return { parts: [...parts, { kind: "text", text: e.text }], error };
-        }),
-      };
-    case "retry": {
+      return update((t) => {
+        const last = t.parts[t.parts.length - 1];
+        if (last?.kind === "text") {
+          return { ...t, parts: [...t.parts.slice(0, -1), { kind: "text", text: last.text + e.text }] };
+        }
+        return { ...t, parts: [...t.parts, { kind: "text", text: e.text }] };
+      });
+    case "retry":
       // The model call is being re-issued: drop the text streamed by the failed attempt,
       // which is everything after the last tool activity.
-      return {
-        ...state,
-        turns: withAssistant(state.turns, (parts, error) => {
-          let keep = parts.length;
-          while (keep > 0 && parts[keep - 1].kind === "text") keep--;
-          return { parts: parts.slice(0, keep), error };
-        }),
-      };
-    }
+      return update((t) => {
+        let keep = t.parts.length;
+        while (keep > 0 && t.parts[keep - 1].kind === "text") keep--;
+        return { ...t, parts: t.parts.slice(0, keep) };
+      });
     case "tool_start":
-      return {
-        ...state,
-        turns: withAssistant(state.turns, (parts, error) => ({
-          parts: [...parts, { kind: "tool", id: e.id, name: e.name, input: e.input, status: "running" }],
-          error,
-        })),
-      };
+      return update((t) => ({
+        ...t,
+        parts: [...t.parts, { kind: "tool", id: e.id, name: e.name, input: e.input, status: "running" }],
+      }));
     case "tool_end":
-      return {
-        ...state,
-        turns: withAssistant(state.turns, (parts, error) => ({
-          parts: setToolStatus(parts, e.id, e.name, e.is_error ? "error" : "done"),
-          error,
-        })),
-      };
+      return update((t) => ({ ...t, parts: setToolStatus(t.parts, e.id, e.name, e.is_error ? "error" : "done") }));
     case "tool_skipped":
-      return {
-        ...state,
-        turns: withAssistant(state.turns, (parts, error) => ({ parts: setToolStatus(parts, e.id, e.name, "skipped"), error })),
-      };
+      return update((t) => ({ ...t, parts: setToolStatus(t.parts, e.id, e.name, "skipped") }));
     case "confirm":
       return { ...state, pending: e.actions };
     case "error":
-      return { ...state, turns: withAssistant(state.turns, (parts) => ({ parts, error: e.message })) };
+      return update((t) => ({ ...t, error: e.message }));
     case "done":
       return { ...state, busy: false };
   }

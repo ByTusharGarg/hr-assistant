@@ -6,7 +6,8 @@
                  +--(read-only tools)--^                      |
                  +--(any write tool)--> confirm (interrupt) --+
 
-Claude is called with the official Anthropic SDK (streaming). LangGraph supplies the
+The model is chosen per message (see llm.ModelRouter): Claude through the Anthropic SDK,
+other providers through aisuite. LangGraph supplies the
 loop, per-conversation memory (checkpointer) and the human-in-the-loop pause: before
 any write tool runs, the graph interrupts and waits for the user to approve or decline.
 The conversation history is append-only and keeps Claude's full content blocks
@@ -30,6 +31,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from .config import Settings
+from .llm import ModelError
 from .tools import ToolBox
 
 log = logging.getLogger(__name__)
@@ -59,43 +61,8 @@ How to work:
 """
 
 Emit = Callable[[dict[str, Any]], None]
-ModelFn = Callable[[str, list[dict], list[dict], Emit], Awaitable[dict[str, Any]]]
-
-
-class ClaudeModel:
-    """Calls Claude with streaming; emits text deltas; returns the final turn as plain dicts."""
-
-    def __init__(self, settings: Settings, client: anthropic.AsyncAnthropic | None = None):
-        self.settings = settings
-        self.client = client or anthropic.AsyncAnthropic()
-
-    async def __call__(self, system: str, messages: list[dict], tools: list[dict], emit: Emit) -> dict:
-        for attempt in range(3):
-            try:
-                async with self.client.beta.messages.stream(
-                    model=self.settings.model,
-                    max_tokens=self.settings.max_tokens,
-                    system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-                    cache_control={"type": "ephemeral"},  # also cache the growing conversation
-                    messages=messages,
-                    tools=tools,
-                    output_config={"effort": self.settings.effort},
-                    # If a safety classifier declines, retry server-side on the recommended model.
-                    betas=["server-side-fallback-2026-07-01"],
-                    fallbacks="default",
-                ) as stream:
-                    async for event in stream:
-                        if event.type == "text":
-                            emit({"type": "text", "text": event.text})
-                    final = await stream.get_final_message()
-                break
-            except ValueError:
-                # Tool-input JSON the SDK couldn't parse at all (eager input streaming);
-                # nothing was appended, so re-issue the turn. API errors aren't ValueError.
-                if attempt == 2:
-                    raise
-                emit({"type": "retry"})
-        return {"content": [b.to_dict() for b in final.content], "stop_reason": final.stop_reason}
+# model(system, messages, tools, emit, model_id) -> {"content": [...], "stop_reason": str}
+ModelFn = Callable[..., Awaitable[dict[str, Any]]]
 
 
 class AgentState(TypedDict, total=False):
@@ -103,6 +70,7 @@ class AgentState(TypedDict, total=False):
     steps: int
     halt: bool
     decision: dict | None
+    model_id: str | None  # model picked for the current user message
 
 
 def _tool_calls(state: AgentState) -> list[dict]:
@@ -119,7 +87,8 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
         if steps >= settings.max_agent_steps:
             emit({"type": "error", "message": "Stopped: too many steps for one request."})
             return {"halt": True}
-        turn = await model(SYSTEM_PROMPT, state["messages"], toolbox.definitions, emit)
+        turn = await model(SYSTEM_PROMPT, state["messages"], toolbox.definitions, emit,
+                           model_id=state.get("model_id"))
         content, stop = turn["content"], turn["stop_reason"]
         has_tools = any(b.get("type") == "tool_use" for b in content)
         if stop == "refusal":
@@ -192,7 +161,8 @@ class Agent:
         state = await self.graph.aget_state(self._config(thread_id))
         return state.interrupts[0].value if state.interrupts else None
 
-    async def chat(self, thread_id: str | None, message: str) -> AsyncIterator[dict]:
+    async def chat(self, thread_id: str | None, message: str,
+                   model_id: str | None = None) -> AsyncIterator[dict]:
         thread_id = thread_id or uuid.uuid4().hex
         yield {"type": "thread", "thread_id": thread_id}
         if await self.pending_confirmation(thread_id):
@@ -205,7 +175,7 @@ class Agent:
             {"type": "text", "text": f"(Today's date: {date.today().isoformat()})"},
             {"type": "text", "text": message},
         ]}
-        async for event in self._run(thread_id, {"messages": [user_turn], "steps": 0}):
+        async for event in self._run(thread_id, {"messages": [user_turn], "steps": 0, "model_id": model_id}):
             yield event
 
     async def confirm(self, thread_id: str, approved: bool) -> AsyncIterator[dict]:
@@ -227,8 +197,10 @@ class Agent:
                 elif mode == "updates" and "__interrupt__" in chunk:
                     for intr in chunk["__interrupt__"]:
                         yield intr.value
+        except ModelError as e:
+            yield {"type": "error", "message": str(e)}
         except anthropic.AuthenticationError:
-            yield {"type": "error", "message": "Claude API authentication failed: set ANTHROPIC_API_KEY."}
+            yield {"type": "error", "message": "Claude API authentication failed: check the Anthropic API key in Settings."}
         except anthropic.RateLimitError:
             yield {"type": "error", "message": "Claude API rate limit hit; try again shortly."}
         except anthropic.APIStatusError as e:
@@ -238,7 +210,7 @@ class Agent:
         except Exception as e:  # anything else: log it, keep the stream well-formed
             log.exception("agent run failed")
             if "authentication method" in str(e):
-                yield {"type": "error", "message": "No Claude API credentials: set ANTHROPIC_API_KEY in backend/.env."}
+                yield {"type": "error", "message": "No Anthropic API key: add one in Settings."}
             else:
                 yield {"type": "error", "message": f"Something went wrong: {type(e).__name__}."}
         yield {"type": "done"}
