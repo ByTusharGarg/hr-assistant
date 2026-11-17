@@ -98,7 +98,7 @@ Events (`data: {json}`): `thread`, `text`, `tool_start`, `tool_end`, `tool_skipp
 ```powershell
 cd backend
 .venv\Scripts\python -m pytest -q
-cd ..rontend
+cd ..\frontend
 npm test; npm run typecheck; npm run lint
 ```
 
