@@ -152,6 +152,7 @@ class Agent:
     """Runs conversations by thread id and turns graph output into UI events."""
 
     def __init__(self, model: ModelFn, toolbox: ToolBox, settings: Settings, checkpointer=None):
+        self.toolbox = toolbox
         self.graph = build_graph(model, toolbox, settings, checkpointer)
 
     def _config(self, thread_id: str) -> dict:

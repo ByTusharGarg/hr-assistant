@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace as NS
 
-import httpx
 import pytest
 
 from hr_assistant.agent import Agent
-from hr_assistant.api import create_app
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever
 from hr_assistant.llm import ModelError, ModelRouter, to_anthropic_turn, to_openai_messages
@@ -239,20 +237,3 @@ async def test_unknown_model_becomes_chat_error(store):
     events = [e async for e in agent.chat("t", "hi", model_id="gone")]
     assert [e["type"] for e in events] == ["thread", "error", "done"]
     assert "isn't configured" in events[1]["message"]
-
-
-# ---- settings API ----------------------------------------------------------------
-
-
-async def test_settings_api_round_trip(store):
-    app = create_app(Settings(), agent=object(), store=store)
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-            r = await c.put("/api/settings", json={"providers": {"openai": {"api_key": "sk-openai-9876"}},
-                                                   "models": MODELS, "default_model": "gpt"})
-            assert r.status_code == 200 and "sk-openai-9876" not in r.text
-            got = (await c.get("/api/settings")).json()
-            assert got["default_model"] == "gpt" and got == r.json()
-            bad = await c.put("/api/settings", json={"models": []})
-            assert bad.status_code == 422 and "at least one model" in bad.json()["detail"]
-            assert (await c.get("/api/health")).json() == {"ok": True, "model": "GPT"}

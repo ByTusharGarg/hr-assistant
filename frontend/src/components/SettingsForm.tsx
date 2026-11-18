@@ -1,8 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { getSettings, saveSettings } from "@/lib/api";
+import { getSettings, me, saveSettings } from "@/lib/api";
+import { getToken, UnauthorizedError } from "@/lib/auth";
 import { MODEL_EXAMPLES, slugify, type ProviderInfo, type SettingsData } from "@/lib/settings";
 
 type ModelRow = {
@@ -52,6 +54,8 @@ function Badge({ tone, children }: { tone: "ok" | "info" | "warn" | "neutral"; c
 }
 
 export function SettingsForm() {
+  const router = useRouter();
+  const [notAdmin, setNotAdmin] = useState(false);
   const [data, setData] = useState<SettingsData | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rows, setRows] = useState<ModelRow[]>([]);
@@ -69,14 +73,45 @@ export function SettingsForm() {
   }
 
   useEffect(() => {
-    getSettings().then(load, (e: Error) => setLoadError(e.message));
-  }, []);
+    if (!getToken()) {
+      router.replace("/login");
+      return;
+    }
+    let live = true;
+    me()
+      .then(async (user) => {
+        if (!live) return;
+        if (!user.is_admin) {
+          setNotAdmin(true);
+          return;
+        }
+        const d = await getSettings();
+        if (live) load(d);
+      })
+      .catch((e: Error) => {
+        if (!live) return;
+        if (e instanceof UnauthorizedError) router.replace("/login");
+        else setLoadError(`${e.message}. Is the backend running?`);
+      });
+    return () => {
+      live = false;
+    };
+  }, [router]);
 
+  if (notAdmin) {
+    return (
+      <Shell>
+        <p className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:ring-amber-900">
+          Only an admin can change Settings. Sign in as an admin to manage providers, keys and models.
+        </p>
+      </Shell>
+    );
+  }
   if (loadError) {
     return (
       <Shell>
         <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
-          {loadError}. Is the backend running?
+          {loadError}
         </p>
       </Shell>
     );
@@ -126,6 +161,10 @@ export function SettingsForm() {
       load(saved);
       setMessage({ ok: true, text: "Saved." });
     } catch (e) {
+      if (e instanceof UnauthorizedError) {
+        router.replace("/login");
+        return;
+      }
       setMessage({ ok: false, text: (e as Error).message });
     } finally {
       setSaving(false);

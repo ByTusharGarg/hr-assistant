@@ -40,7 +40,10 @@ class Settings:
     handbook_path: Path = BACKEND_DIR / "data" / "handbook.md"
     settings_path: Path = BACKEND_DIR / "data" / "settings.json"  # models + provider keys (UI Settings)
     mcp_command: str = field(default_factory=_default_mcp_command)
-    mcp_env: dict[str, str] = field(default_factory=dict)
+    horilla_url: str = "http://localhost:8000"
+    admin_users: set[str] = field(default_factory=lambda: {"admin"})  # may change Settings
+    session_idle_minutes: int = 480
+    max_sessions: int = 50  # one horilla-mcp process each
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:3000"])
 
     @classmethod
@@ -54,11 +57,11 @@ class Settings:
             s.handbook_path = Path(path)
         if path := os.environ.get("SETTINGS_PATH"):
             s.settings_path = Path(path)
-        # Optional: pass Horilla credentials through to the MCP server. If unset,
-        # horilla-mcp falls back to its own .env file.
-        for key in ("HORILLA_URL", "HORILLA_USERNAME", "HORILLA_PASSWORD"):
-            if key in os.environ:
-                s.mcp_env[key] = os.environ[key]
+        s.horilla_url = os.environ.get("HORILLA_URL", s.horilla_url)
+        if users := os.environ.get("ADMIN_USERS"):
+            s.admin_users = {u.strip() for u in users.split(",") if u.strip()}
+        s.session_idle_minutes = int(os.environ.get("SESSION_IDLE_MINUTES", s.session_idle_minutes))
+        s.max_sessions = int(os.environ.get("MAX_SESSIONS", s.max_sessions))
         if origins := os.environ.get("CORS_ORIGINS"):
             s.cors_origins = [o.strip() for o in origins.split(",") if o.strip()]
         return s

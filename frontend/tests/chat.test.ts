@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatReducer, describeInput, initialState, linkCitations, type ChatState, type ServerEvent } from "../src/lib/chat.ts";
-import { parseSSE } from "../src/lib/api.ts";
+import { me, parseSSE } from "../src/lib/api.ts";
+import { getToken, roleLabel, setToken, UnauthorizedError } from "../src/lib/auth.ts";
 import { pickModel, slugify } from "../src/lib/settings.ts";
 
 function play(state: ChatState, ...events: ServerEvent[]): ChatState {
@@ -116,4 +117,40 @@ test("pickModel keeps a remembered model only while it exists", () => {
   assert.equal(pickModel(settings, "deleted"), "opus");
   assert.equal(pickModel(settings, null), "opus");
   assert.equal(slugify("openai-GPT 5 (mini)"), "openai-gpt-5-mini");
+});
+
+// ---- sign-in ------------------------------------------------------------------
+
+test("role labels: admins first, then Horilla's role", () => {
+  assert.equal(roleLabel({ role: "hrexec", is_admin: true }), "Admin");
+  assert.equal(roleLabel({ role: "hrexec", is_admin: false }), "HR");
+  assert.equal(roleLabel({ role: "manager", is_admin: false }), "Manager");
+  assert.equal(roleLabel({ role: "employee", is_admin: false }), "Employee");
+});
+
+function fakeStorage() {
+  const data = new Map<string, string>();
+  return {
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => void data.set(k, v),
+    removeItem: (k: string) => void data.delete(k),
+  };
+}
+
+test("API calls send the session token, and a 401 signs the browser out", async () => {
+  Object.assign(globalThis, { localStorage: fakeStorage() });
+  const seen: (string | null)[] = [];
+  let status = 200;
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    seen.push(new Headers(init.headers).get("Authorization"));
+    return new Response(JSON.stringify({ username: "emma.lee", name: "Emma Lee", role: "employee", is_admin: false }), {
+      status,
+    });
+  }) as typeof fetch;
+  setToken("tok123");
+  assert.equal((await me()).name, "Emma Lee");
+  assert.deepEqual(seen, ["Bearer tok123"]);
+  status = 401;
+  await assert.rejects(me(), UnauthorizedError);
+  assert.equal(getToken(), null);
 });

@@ -10,6 +10,7 @@ import pytest
 
 from hr_assistant.agent import Agent
 from hr_assistant.api import create_app
+from hr_assistant.auth import Login, SessionManager
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever, chunk_markdown
 from hr_assistant.tools import ToolBox
@@ -200,11 +201,26 @@ async def test_toolbox_classifies_real_horilla_tools(retriever):
 
 async def test_api_streams_sse_events(retriever):
     agent, _ = await make_agent(FakeModel([text("Hello!")]), retriever)
-    app = create_app(Settings(), agent=agent)
+
+    async def login(username, password):
+        return Login(access="a", refresh=None, employee={"id": 1, "full_name": "Emma Lee"}, role="employee")
+
+    async def open_session(user, login):
+        async def close():
+            pass
+        return agent, close
+
+    async def logout(refresh):
+        pass
+
+    sessions = SessionManager(login, logout, open_session, admin_users=set())
+    app = create_app(Settings(), sessions=sessions)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-            r = await c.post("/api/chat", json={"message": "hi", "thread_id": "abc"})
+            token = (await c.post("/api/auth/login", json={"username": "emma", "password": "x"})).json()["token"]
+            r = await c.post("/api/chat", json={"message": "hi", "thread_id": "abc"},
+                             headers={"Authorization": f"Bearer {token}"})
     events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
     assert r.headers["content-type"].startswith("text/event-stream")
     assert events[0] == {"type": "thread", "thread_id": "abc"}

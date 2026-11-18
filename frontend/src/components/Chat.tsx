@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useReducer, useRef, useState } from "react";
 import { chatReducer, initialState, type ServerEvent } from "@/lib/chat";
-import { API_URL, confirmActions, getSettings, sendMessage } from "@/lib/api";
+import { API_URL, confirmActions, getSettings, logout, me, sendMessage } from "@/lib/api";
+import { getToken, roleLabel, UnauthorizedError, type User } from "@/lib/auth";
 import { pickModel, type SettingsData } from "@/lib/settings";
 import { ConfirmCard } from "./ConfirmCard";
 import { Transcript } from "./Transcript";
@@ -25,9 +27,10 @@ function remembered(): string | null {
   }
 }
 
-type Status = { state: "checking" } | { state: "up"; settings: SettingsData } | { state: "down" };
+type Status = { state: "checking" } | { state: "up"; settings: SettingsData; user: User } | { state: "down" };
 
 export function Chat() {
+  const router = useRouter();
   const [state, dispatch] = useReducer(chatReducer, initialState);
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState<Status>({ state: "checking" });
@@ -35,6 +38,7 @@ export function Chat() {
   const stateRef = useRef(state);
   const modelRef = useRef(modelId);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const sessionRef = useRef<string | null>(null); // the session the shown conversation belongs to
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -42,21 +46,35 @@ export function Chat() {
     modelRef.current = modelId;
   }, [state, modelId]);
 
-  // Load the configured models. This effect also re-runs when the user comes back
-  // from the Settings page, so the picker reflects any changes made there.
+  // Check the session and load the configured models. This effect also re-runs when the
+  // user comes back from another page (Settings, or Sign in as someone else), so the
+  // picker reflects saved changes and a different session starts a fresh conversation.
   useEffect(() => {
+    const token = getToken();
+    if (!token) {
+      router.replace("/login");
+      return;
+    }
+    if (sessionRef.current !== token) {
+      if (sessionRef.current) dispatch({ type: "reset" });
+      sessionRef.current = token;
+    }
     let live = true;
-    getSettings()
-      .then((settings) => {
+    Promise.all([me(), getSettings()])
+      .then(([user, settings]) => {
         if (!live) return;
-        setStatus({ state: "up", settings });
+        setStatus({ state: "up", settings, user });
         setModelId((current) => pickModel(settings, current ?? remembered()));
       })
-      .catch(() => live && setStatus({ state: "down" }));
+      .catch((e) => {
+        if (!live) return;
+        if (e instanceof UnauthorizedError) router.replace("/login");
+        else setStatus({ state: "down" });
+      });
     return () => {
       live = false;
     };
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -80,13 +98,26 @@ export function Chat() {
         dispatch({ type: "event", event });
       }
       if (!finished) dispatch({ type: "failed", message: "The connection to the assistant was lost." });
-    } catch {
+    } catch (e) {
+      if (e instanceof UnauthorizedError) {
+        dispatch({ type: "failed", message: e.message });
+        router.replace("/login");
+        return;
+      }
       dispatch({
         type: "failed",
         message: `Could not reach the assistant at ${API_URL}. Is the backend running?`,
       });
       setStatus({ state: "down" });
     }
+  }
+
+  async function signOut() {
+    await logout();
+    dispatch({ type: "reset" });
+    sessionRef.current = null;
+    setStatus({ state: "checking" });
+    router.replace("/login");
   }
 
   async function send(text: string) {
@@ -115,6 +146,7 @@ export function Chat() {
 
   const empty = state.turns.length === 0;
   const models = status.state === "up" ? status.settings.models : [];
+  const user = status.state === "up" ? status.user : null;
   const selected = models.find((m) => m.id === modelId);
   const noUsableModel = status.state === "up" && !models.some((m) => m.available);
 
@@ -136,12 +168,20 @@ export function Chat() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Link
-            href="/settings"
-            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
-          >
-            Settings
-          </Link>
+          {user && (
+            <p className="hidden text-right text-xs leading-tight sm:block">
+              <span className="block font-medium text-zinc-800 dark:text-zinc-200">{user.name}</span>
+              <span className="text-zinc-500 dark:text-zinc-400">{roleLabel(user)}</span>
+            </p>
+          )}
+          {user?.is_admin && (
+            <Link
+              href="/settings"
+              className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+            >
+              Settings
+            </Link>
+          )}
           <button
             type="button"
             onClick={() => dispatch({ type: "reset" })}
@@ -150,6 +190,16 @@ export function Chat() {
           >
             New chat
           </button>
+          {user && (
+            <button
+              type="button"
+              onClick={signOut}
+              disabled={state.busy}
+              className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+            >
+              Sign out
+            </button>
+          )}
         </div>
       </header>
 
@@ -158,10 +208,16 @@ export function Chat() {
           {noUsableModel && (
             <p className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:ring-amber-900">
               No model has an API key yet.{" "}
-              <Link href="/settings" className="font-medium underline">
-                Add one in Settings
-              </Link>{" "}
-              to start chatting.
+              {user?.is_admin ? (
+                <>
+                  <Link href="/settings" className="font-medium underline">
+                    Add one in Settings
+                  </Link>{" "}
+                  to start chatting.
+                </>
+              ) : (
+                "Ask an admin to add one in Settings."
+              )}
             </p>
           )}
           {empty ? (

@@ -1,3 +1,4 @@
+import { clearToken, getToken, UnauthorizedError, type User } from "./auth.ts";
 import type { ServerEvent } from "./chat";
 import type { SettingsData, SettingsUpdate } from "./settings";
 
@@ -26,12 +27,28 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerato
   }
 }
 
+/** fetch with the session token; a 401 signs the browser out and throws UnauthorizedError. */
+async function call(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = getToken();
+  const headers = new Headers(init.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (init.body) headers.set("Content-Type", "application/json");
+  const res = await fetch(`${API_URL}${path}`, { cache: "no-store", ...init, headers });
+  if (res.status === 401) {
+    clearToken();
+    throw new UnauthorizedError();
+  }
+  return res;
+}
+
+/** The server's error message (FastAPI's `detail`), or a fallback. */
+async function detail(res: Response, fallback: string): Promise<string> {
+  const body = await res.json().catch(() => null);
+  return typeof body?.detail === "string" ? body.detail : `${fallback} (${res.status})`;
+}
+
 async function* post(path: string, body: unknown): AsyncGenerator<ServerEvent> {
-  const res = await fetch(`${API_URL}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const res = await call(path, { method: "POST", body: JSON.stringify(body) });
   if (!res.ok || !res.body) {
     throw new Error(`The assistant returned ${res.status} ${res.statusText}`.trim());
   }
@@ -50,28 +67,47 @@ export function confirmActions(threadId: string, approved: boolean) {
   return post(`/api/chat/${encodeURIComponent(threadId)}/confirm`, { approved });
 }
 
-export async function health(): Promise<{ ok: boolean; model: string }> {
-  const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
-  if (!res.ok) throw new Error(String(res.status));
+/** Sign in with a Horilla username and password; throws with the server's message. */
+export async function login(username: string, password: string): Promise<{ token: string; user: User }> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+  } catch {
+    throw new Error(`Could not reach the assistant at ${API_URL}. Is the backend running?`);
+  }
+  if (!res.ok) throw new Error(await detail(res, "Sign-in failed"));
+  return res.json();
+}
+
+export async function logout(): Promise<void> {
+  try {
+    await call("/api/auth/logout", { method: "POST" });
+  } catch {
+    // already signed out on the server, or it's unreachable: forget the token anyway
+  } finally {
+    clearToken();
+  }
+}
+
+export async function me(): Promise<User> {
+  const res = await call("/api/auth/me");
+  if (!res.ok) throw new Error(await detail(res, "Could not load your account"));
   return res.json();
 }
 
 export async function getSettings(): Promise<SettingsData> {
-  const res = await fetch(`${API_URL}/api/settings`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`Could not load settings (${res.status})`);
+  const res = await call("/api/settings");
+  if (!res.ok) throw new Error(await detail(res, "Could not load settings"));
   return res.json();
 }
 
 /** Save settings; throws with the server's message when it rejects them. */
 export async function saveSettings(update: SettingsUpdate): Promise<SettingsData> {
-  const res = await fetch(`${API_URL}/api/settings`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(update),
-  });
-  if (!res.ok) {
-    const detail = await res.json().then((b) => b?.detail, () => null);
-    throw new Error(typeof detail === "string" ? detail : `Could not save settings (${res.status})`);
-  }
+  const res = await call("/api/settings", { method: "PUT", body: JSON.stringify(update) });
+  if (!res.ok) throw new Error(await detail(res, "Could not save settings"));
   return res.json();
 }
