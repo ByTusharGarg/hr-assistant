@@ -18,15 +18,20 @@ Next.js UI: sign-in, chat (model picker per message, streaming, tool activity, c
              Approve / Decline card) and Settings (admins: providers, keys, models)
     │  Bearer session token on every request; SSE for chat
     ▼
-FastAPI ── /api/auth/login ──► Horilla /api/auth/login/ (checks the password, returns JWTs)
+FastAPI (any number of copies) ── /api/auth/login ──► Horilla (checks the password, returns JWTs)
+   │    │
+   │    └── Postgres: sessions (Horilla tokens encrypted), conversation owners,
+   │                  LangGraph checkpoints (history + pending approvals), Settings
    │
-   └─ one session per signed-in user:
-        LangGraph agent (own conversation memory) ──► ModelRouter ─┬─► Claude: Anthropic SDK
-           │                                                       └─► others: aisuite
-           ├── search_handbook ──► handbook retriever (keyword now, pgvector next)
-           └── 14 Horilla tools ──► MCP client ──stdio──► horilla-mcp (started with this
-                                                          user's JWTs) ──REST──► Horilla
+   └─ LangGraph agent ──► ModelRouter ─┬─► Claude: Anthropic SDK
+        │                              └─► others: aisuite
+        ├── search_handbook ──► handbook retriever (keyword now, pgvector next)
+        └── 14 Horilla tools ──► MCP client ──HTTP──► horilla-mcp --delegated (any number
+                                 (user's JWT in each      of copies) ──REST as that user──► Horilla
+                                  call's _meta)
 ```
+
+Without `DATABASE_URL` and `HORILLA_MCP_URL` the same code runs as one process: state in memory and horilla-mcp over stdio.
 
 The agent graph:
 
@@ -40,7 +45,8 @@ START → call_model ─(no tool calls)─────────────�
 Design choices worth knowing:
 
 - **Approval enforced in code, not by prompt.** Every MCP tool not annotated read-only (`apply_leave`, `approve_leave_request`, `reject_leave_request`, `clock_in`, `clock_out`) goes through `confirm`, a LangGraph `interrupt`. Declined actions never run; Claude gets a tool result saying the user declined. A new message sent while an action is pending declines it, so the history never has a tool call without a result.
-- **Sign in with Horilla, act as that user.** Login checks the username and password against Horilla and keeps only the tokens Horilla returns, never the password. Each session starts its own horilla-mcp process with that user's tokens, so Horilla itself enforces what each person may see and do, and a session has its own agent and conversation memory, so nobody can read or continue someone else's conversation (or approve their pending action) even with its thread id. The browser gets an opaque random session token; the Horilla tokens never leave the backend. Sign out ends the session, stops its horilla-mcp process and revokes the Horilla refresh token. Sessions end after 8 idle hours, and live in memory, so restarting the API signs everyone out.
+- **Sign in with Horilla, act as that user.** Login checks the username and password against Horilla and keeps only the tokens Horilla returns, never the password. Every tool call carries the signed-in user's Horilla access token to horilla-mcp (in the MCP request's `_meta`), so Horilla itself enforces what each person may see and do. The API renews the access token shortly before it expires; Horilla rotates refresh tokens, so renewals take turns under a row lock in Postgres, even across servers. The browser gets an opaque random session token (only its hash is stored); the Horilla tokens never leave the backend. Each conversation belongs to the user who started it: nobody else can continue it or approve its pending action, even with its id. Sign out deletes the session and revokes the Horilla refresh token; sessions also end after 8 idle hours.
+- **Horizontal scaling.** With `DATABASE_URL` set, the API keeps nothing in memory that matters: sessions, conversation owners, LangGraph checkpoints (so a pending approval proposed on one server can be approved on another) and Settings are all in Postgres. horilla-mcp runs as a separate stateless HTTP service in delegated mode, so it scales the same way. Neither needs sticky sessions. SSE is fine behind a load balancer: each stream is just the response to one `POST`, produced by the server that took it; set the proxy's idle timeout above your longest reply and don't buffer `text/event-stream`. Tokens and API keys are encrypted at rest with a key derived from `SESSION_SECRET`, and the token passed to tools is kept out of saved checkpoints.
 - **MCP client and server.** The assistant consumes horilla-mcp over stdio. Tool definitions come from the server's tool list, so new Horilla tools show up without code changes here, and the read-only annotation decides whether they need approval.
 - **A model per message.** Each chat request carries a `model_id` from the models configured in Settings; the graph keeps it in state, so a confirmed action continues on the model that proposed it. `ModelRouter` sends Claude models to the `anthropic` SDK (streaming, adaptive thinking with `effort`, prompt caching, server-side fallback) and every other provider to aisuite. LangGraph handles the loop, per-conversation memory and the human-in-the-loop pause.
 - **One history, two formats.** The conversation is stored in the Anthropic Messages format and never rewritten, so Claude always gets its full content blocks, including thinking blocks, even after other models answered in between. For other providers the history is converted to OpenAI chat messages on the way out (tool_use to tool_calls, tool_result to tool messages, thinking left out of that copy), and their replies are converted back to text and tool_use blocks.
@@ -59,7 +65,27 @@ copy .env.example .env        # optional overrides; keys can go in Settings inst
 .venv\Scripts\hr-assistant    # API on http://127.0.0.1:8100
 ```
 
-Each signed-in user gets their own horilla-mcp subprocess, so Horilla must be running (see the horilla-mcp README, section 4). horilla-mcp's own `.env` isn't used here: it runs with the signed-in user's tokens.
+Horilla must be running (see the horilla-mcp README, section 4). With no further settings the API keeps its state in memory and starts one horilla-mcp over stdio in delegated mode, so each tool call runs as the signed-in user; horilla-mcp's own `.env` login isn't used.
+
+To run it the way it would be deployed, with shared state and a separate MCP service (still all on your machine):
+
+```powershell
+# terminal: horilla-mcp as an HTTP service (put MCP_AUTH_TOKEN=<random 32+ chars> in horilla-mcp's .env)
+cd ..\horilla-mcp
+.venv\Scripts\horilla-mcp --http --delegated --port 9000
+
+# backend/.env
+DATABASE_URL=postgresql://user:password@localhost:5432/hr_assistant
+SESSION_SECRET=<random 32+ chars>
+HORILLA_MCP_URL=http://127.0.0.1:9000/mcp
+HORILLA_MCP_TOKEN=<the same MCP_AUTH_TOKEN>
+
+# then start as many API servers as you like
+.venv\Scripts\hr-assistant --port 8100
+.venv\Scripts\hr-assistant --port 8101
+```
+
+The API creates its tables on startup. To keep them in a schema of an existing database (e.g. Horilla's), add `?options=-csearch_path%3Dhr_assistant` to `DATABASE_URL` and create the schema once. On Windows the API switches to the selector event loop when `DATABASE_URL` is set (psycopg's async driver needs it); use `HORILLA_MCP_URL` there, since that loop can't start a stdio subprocess.
 
 Then start the UI in a second terminal and open http://localhost:3000:
 
@@ -126,13 +152,16 @@ Events (`data: {json}`): `thread`, `model` (which model is answering), `text`, `
 | Variable | Default | |
 |---|---|---|
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, ... | | optional; used when Settings has no key for that provider |
-| `SETTINGS_PATH` | `data/settings.json` | where Settings are saved |
+| `SETTINGS_PATH` | `data/settings.json` | where Settings are saved without `DATABASE_URL` (with it, they're in Postgres) |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | default model before any settings are saved |
 | `CLAUDE_EFFORT` | `medium` | default effort for Claude models (`low` / `medium` / `high`) |
 | `HORILLA_URL` | `http://localhost:8000` | the Horilla that users sign in to |
 | `ADMIN_USERS` | `admin` | comma-separated Horilla usernames that may change Settings |
 | `SESSION_IDLE_MINUTES` | `480` | sign users out after this long without a request |
-| `MAX_SESSIONS` | `50` | most people signed in at once (each runs a horilla-mcp process) |
+| `DATABASE_URL` | | Postgres for sessions, conversations and Settings; unset keeps them in memory (one server) |
+| `SESSION_SECRET` | | required with `DATABASE_URL`: 32+ random characters; encrypts Horilla tokens and API keys at rest |
+| `HORILLA_MCP_URL`, `HORILLA_MCP_TOKEN` | | a shared `horilla-mcp --http --delegated` and its `MCP_AUTH_TOKEN`; unset starts horilla-mcp over stdio |
+| `MAX_SESSIONS` | `10000` | most people signed in at once |
 | `HANDBOOK_PATH` | `data/handbook.md` | your policy handbook (Markdown, `##`/`###` sections) |
 | `CORS_ORIGINS` | `http://localhost:3000` | the UI's origin |
 
@@ -145,7 +174,15 @@ cd ..\frontend
 npm test; npm run typecheck; npm run lint
 ```
 
-The tests are offline and cost nothing. The auth tests cover login (Horilla tokens never reach the browser), wrong passwords, every endpoint refusing requests without a session, admin-only Settings, users not seeing each other's conversations, logout revoking the Horilla token, idle expiry, a session that fails to start, and Horilla's error codes; one test starts a real horilla-mcp process with token credentials. A scripted fake model drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit, error handling and a different model per message. The model tests cover the settings store (keys never returned, keep and remove semantics, validation, environment keys), the history conversion in both directions, the router with fake aisuite streams (text, tool-call fragments, non-streaming fallback, readable errors) and the settings API. The tool classification is checked against the real horilla-mcp server in process. The frontend tests cover the session token (sent on every call, cleared on a 401), role labels, the event reducer (streaming, tool status, confirm and decline, retry, errors, model labels), the model picker default, citation parsing and the SSE parser.
+The tests are offline and cost nothing. The auth tests cover login (Horilla tokens never reach the browser), wrong passwords, every endpoint refusing requests without a session, admin-only Settings, tool calls carrying the signed-in user's own token, conversations private to their owner, renewing an expiring token (once, even under concurrent requests) and signing out when renewal fails, logout revoking the Horilla token, idle expiry and Horilla's error codes.
+
+With `TEST_DATABASE_URL` set, three more tests run two API servers against one Postgres: a session made on one works on the other, an action proposed on one is approved through the other, Settings saved on one are served by the other, sign-out on one ends the session everywhere; Horilla tokens and API keys are encrypted at rest and the tools' token never lands in a checkpoint; a changed `SESSION_SECRET` signs everyone out instead of failing. They use their own schema, `hr_assistant_test`:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/dbname"
+.venv\Scripts\python -m pytest -q tests\test_auth.py
+```
+ A scripted fake model drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit, error handling and a different model per message. The model tests cover the settings store (keys never returned, keep and remove semantics, validation, environment keys), the history conversion in both directions, the router with fake aisuite streams (text, tool-call fragments, non-streaming fallback, readable errors) and the settings API. The tool classification is checked against the real horilla-mcp server in process. The frontend tests cover the session token (sent on every call, cleared on a 401), role labels, the event reducer (streaming, tool status, confirm and decline, retry, errors, model labels), the model picker default, citation parsing and the SSE parser.
 
 ## Roadmap
 
@@ -153,10 +190,11 @@ The tests are offline and cost nothing. The auth tests cover login (Horilla toke
 - [x] SSE API and offline tests
 - [x] Next.js chat UI: streaming text, tool activity, citation badges, Approve / Decline card, backend status
 - [x] Model per message across providers (Anthropic SDK for Claude, aisuite for the rest), Settings page for providers, keys and models
-- [x] Login with Horilla accounts: a session and a horilla-mcp process per user, acting with their permissions; admin-only Settings
+- [x] Login with Horilla accounts, acting with each user's permissions; admin-only Settings
+- [x] Horizontal scaling: sessions, conversations (Postgres checkpointer) and Settings in Postgres; horilla-mcp as a stateless delegated HTTP service
+- [ ] Conversation list in the UI, so a reload brings a conversation back (the history is already persisted)
 - [ ] pgvector retriever with embeddings in place of keyword search
 - [ ] Evals: groundedness of policy answers and correct tool choice; Langfuse tracing
-- [ ] Persistent conversations (Postgres checkpointer)
 - [ ] Deploy (Railway or a VM with Horilla demo data) and a demo GIF
 
 ## Project layout
@@ -165,7 +203,8 @@ The tests are offline and cost nothing. The auth tests cover login (Horilla toke
 backend/
   data/handbook.md            sample HR policy handbook (fictional)
   src/hr_assistant/
-    auth.py                   Horilla login, sessions (one agent + horilla-mcp per user)
+    auth.py                   Horilla login, sessions, token renewal
+    storage.py                in-memory or Postgres state: sessions, conversation owners, checkpoints, Settings
     agent.py                  LangGraph graph, model node, approval interrupt
     llm.py                    ModelRouter: Claude via Anthropic SDK, others via aisuite; history conversion
     models.py                 providers, model list and keys (settings.json), validation

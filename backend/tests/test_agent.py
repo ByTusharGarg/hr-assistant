@@ -5,12 +5,9 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from hr_assistant.agent import Agent
-from hr_assistant.api import create_app
-from hr_assistant.auth import Login, SessionManager
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever, chunk_markdown
 from hr_assistant.tools import ToolBox
@@ -53,6 +50,7 @@ class FakeModel:
 class FakeMCP:
     def __init__(self):
         self.calls = []
+        self.metas = []
 
     async def list_tools(self):
         def tool(name, read_only):
@@ -60,8 +58,9 @@ class FakeMCP:
                                    annotations=SimpleNamespace(read_only_hint=read_only))
         return SimpleNamespace(tools=[tool("get_my_leave_balance", True), tool("apply_leave", False)])
 
-    async def call_tool(self, name, arguments=None):
+    async def call_tool(self, name, arguments=None, meta=None):
         self.calls.append((name, arguments))
+        self.metas.append(meta)
         return SimpleNamespace(content=[SimpleNamespace(text=f'{{"tool": "{name}", "ok": true}}')], is_error=False)
 
 
@@ -196,35 +195,6 @@ async def test_toolbox_classifies_real_horilla_tools(retriever):
     assert all(d["eager_input_streaming"] for d in toolbox.definitions)
 
 
-# ---- HTTP API ----------------------------------------------------------------
-
-
-async def test_api_streams_sse_events(retriever):
-    agent, _ = await make_agent(FakeModel([text("Hello!")]), retriever)
-
-    async def login(username, password):
-        return Login(access="a", refresh=None, employee={"id": 1, "full_name": "Emma Lee"}, role="employee")
-
-    async def open_session(user, login):
-        async def close():
-            pass
-        return agent, close
-
-    async def logout(refresh):
-        pass
-
-    sessions = SessionManager(login, logout, open_session, admin_users=set())
-    app = create_app(Settings(), sessions=sessions)
-    async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-            token = (await c.post("/api/auth/login", json={"username": "emma", "password": "x"})).json()["token"]
-            r = await c.post("/api/chat", json={"message": "hi", "thread_id": "abc"},
-                             headers={"Authorization": f"Bearer {token}"})
-    events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
-    assert r.headers["content-type"].startswith("text/event-stream")
-    assert events[0] == {"type": "thread", "thread_id": "abc"}
-    assert {"type": "text", "text": "Hello!"} in events and events[-1] == {"type": "done"}
 
 
 async def test_model_id_is_used_per_message_and_for_the_confirmed_continuation(retriever):

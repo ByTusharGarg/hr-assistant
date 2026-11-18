@@ -25,6 +25,7 @@ from datetime import date
 from typing import Annotated, Any, TypedDict
 
 import anthropic
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
@@ -61,6 +62,10 @@ How to work:
 """
 
 Emit = Callable[[dict[str, Any]], None]
+
+# Config key for the signed-in user's Horilla credentials ({"token", "employee"}). It starts
+# with "__" so LangGraph never copies it into saved checkpoint metadata.
+HORILLA_USER = "__horilla_user"
 # model(system, messages, tools, emit, model_id) -> {"content": [...], "stop_reason": str}
 ModelFn = Callable[..., Awaitable[dict[str, Any]]]
 
@@ -116,9 +121,10 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
         approved = bool(answer.get("approved")) if isinstance(answer, dict) else bool(answer)
         return {"decision": {"approved": approved}}
 
-    async def run_tools(state: AgentState) -> dict:
+    async def run_tools(state: AgentState, config: RunnableConfig) -> dict:
         emit = get_stream_writer()
         approved = bool((state.get("decision") or {}).get("approved"))
+        user = (config.get("configurable") or {}).get(HORILLA_USER)
 
         async def run_one(call: dict) -> dict:
             if call["name"] in toolbox.needs_confirmation and not approved:
@@ -126,7 +132,7 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
                 return {"type": "tool_result", "tool_use_id": call["id"], "is_error": True,
                         "content": "The user declined this action, so it was not performed."}
             emit({"type": "tool_start", "id": call["id"], "name": call["name"], "input": call["input"]})
-            out = await toolbox.run(call["name"], call["input"])
+            out = await toolbox.run(call["name"], call["input"], user=user)
             emit({"type": "tool_end", "id": call["id"], "name": call["name"], "is_error": out.is_error})
             result = {"type": "tool_result", "tool_use_id": call["id"], "content": out.content}
             if out.is_error:
@@ -155,43 +161,47 @@ class Agent:
         self.toolbox = toolbox
         self.graph = build_graph(model, toolbox, settings, checkpointer)
 
-    def _config(self, thread_id: str) -> dict:
-        return {"configurable": {"thread_id": thread_id}}
+    def _config(self, thread_id: str, user: dict | None = None) -> dict:
+        configurable: dict[str, Any] = {"thread_id": thread_id}
+        if user is not None:
+            configurable[HORILLA_USER] = user
+        return {"configurable": configurable}
 
     async def pending_confirmation(self, thread_id: str) -> dict | None:
         state = await self.graph.aget_state(self._config(thread_id))
         return state.interrupts[0].value if state.interrupts else None
 
-    async def chat(self, thread_id: str | None, message: str,
-                   model_id: str | None = None) -> AsyncIterator[dict]:
+    async def chat(self, thread_id: str | None, message: str, model_id: str | None = None,
+                   user: dict | None = None) -> AsyncIterator[dict]:
+        """`user` is the signed-in user's Horilla credentials, passed to every tool call."""
         thread_id = thread_id or uuid.uuid4().hex
         yield {"type": "thread", "thread_id": thread_id}
         if await self.pending_confirmation(thread_id):
             # A new message while an action awaits confirmation declines that action,
             # so the history never has a tool call without a result.
-            async for event in self._run(thread_id, Command(resume={"approved": False})):
+            async for event in self._run(thread_id, Command(resume={"approved": False}), user):
                 if event["type"] != "done":
                     yield event
         user_turn = {"role": "user", "content": [
             {"type": "text", "text": f"(Today's date: {date.today().isoformat()})"},
             {"type": "text", "text": message},
         ]}
-        async for event in self._run(thread_id, {"messages": [user_turn], "steps": 0, "model_id": model_id}):
+        async for event in self._run(thread_id, {"messages": [user_turn], "steps": 0, "model_id": model_id}, user):
             yield event
 
-    async def confirm(self, thread_id: str, approved: bool) -> AsyncIterator[dict]:
+    async def confirm(self, thread_id: str, approved: bool, user: dict | None = None) -> AsyncIterator[dict]:
         yield {"type": "thread", "thread_id": thread_id}
         if not await self.pending_confirmation(thread_id):
             yield {"type": "error", "message": "Nothing is waiting for confirmation."}
             yield {"type": "done"}
             return
-        async for event in self._run(thread_id, Command(resume={"approved": approved})):
+        async for event in self._run(thread_id, Command(resume={"approved": approved}), user):
             yield event
 
-    async def _run(self, thread_id: str, graph_input: Any) -> AsyncIterator[dict]:
+    async def _run(self, thread_id: str, graph_input: Any, user: dict | None = None) -> AsyncIterator[dict]:
         try:
             async for mode, chunk in self.graph.astream(
-                graph_input, self._config(thread_id), stream_mode=["custom", "updates"]
+                graph_input, self._config(thread_id, user), stream_mode=["custom", "updates"]
             ):
                 if mode == "custom":
                     yield chunk

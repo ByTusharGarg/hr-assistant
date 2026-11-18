@@ -1,29 +1,33 @@
-"""Sign-in: users log in with their Horilla account and get a session of their own.
+"""Sign-in: users log in with their Horilla account; the assistant then acts as them.
 
 Login checks the username and password against Horilla's /api/auth/login/ and keeps
-only the tokens Horilla returns, never the password. Each session gets its own
-horilla-mcp process started with that user's tokens, and its own agent with its own
-conversation memory, so every tool call runs with the signed-in user's Horilla
-permissions and nobody can read or continue another user's conversations.
+only the tokens Horilla returns, never the password. The tokens stay on the server
+(encrypted at rest in Postgres) and go with every tool call to horilla-mcp, so each
+call runs with the signed-in user's Horilla permissions. The browser holds an opaque
+random session token, sent as `Authorization: Bearer <token>`; only its hash is stored.
 
-The browser holds an opaque random session token and sends it as
-`Authorization: Bearer <token>`. Sessions live in memory: restarting the API signs
-everyone out.
+Sessions live in a Storage (see storage.py), so with Postgres any API server can serve
+any signed-in user.
 """
 
 from __future__ import annotations
 
-import asyncio
+import base64
+import json
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from .storage import SessionRecord, Storage, Tokens, hash_token
+
 log = logging.getLogger(__name__)
+
+REFRESH_MARGIN = 120  # renew the Horilla access token when it has less than this many seconds left
+TOUCH_EVERY = 60  # write last_seen at most once a minute per session
 
 
 class AuthError(Exception):
@@ -57,12 +61,10 @@ class Login:
     role: str
 
 
-# login(username, password) -> Login; raises AuthError
-HorillaLogin = Callable[[str, str], Awaitable[Login]]
-# logout(refresh_token) -> None (best effort)
-HorillaLogout = Callable[[str], Awaitable[None]]
-# open_session(user, login) -> (agent, close)
-OpenSession = Callable[[User, Login], Awaitable[tuple[Any, Callable[[], Awaitable[None]]]]]
+@dataclass(frozen=True)
+class Session:
+    token_hash: str
+    user: User
 
 
 class HorillaAuth:
@@ -94,94 +96,112 @@ class HorillaAuth:
         return Login(access=data["access"], refresh=data.get("refresh"), employee=data.get("employee"),
                      role=(data.get("capabilities") or {}).get("role") or "employee")
 
-    async def logout(self, refresh: str) -> None:
+    async def refresh(self, refresh_token: str) -> tuple[str, str | None]:
+        """New (access, refresh) tokens; Horilla rotates the refresh token on every use."""
         try:
             async with self._client() as c:
-                await c.post("logout/", json={"refresh": refresh})
+                resp = await c.post("refresh/", json={"refresh": refresh_token})
+        except httpx.HTTPError:
+            raise AuthError(f"Could not reach Horilla at {self.base_url}.", 503) from None
+        if resp.status_code != 200:
+            raise AuthError("Your Horilla session has ended. Sign in again.")
+        data = resp.json()
+        return data["access"], data.get("refresh", refresh_token)
+
+    async def logout(self, refresh_token: str) -> None:
+        try:
+            async with self._client() as c:
+                await c.post("logout/", json={"refresh": refresh_token})
         except httpx.HTTPError:
             log.warning("Horilla logout failed; the refresh token stays valid until it expires")
 
 
-@dataclass
-class Session:
-    token: str
-    user: User
-    agent: Any
-    close: Callable[[], Awaitable[None]]
-    refresh: str | None
-    last_seen: float = field(default_factory=time.monotonic)
+def token_expiry(jwt: str) -> float | None:
+    """The `exp` claim of a JWT, read without verifying it (Horilla verifies; this only
+    decides when to renew)."""
+    try:
+        payload = jwt.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"])
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
 
 
 class SessionManager:
-    def __init__(self, login: HorillaLogin, logout: HorillaLogout, open_session: OpenSession, *,
-                 admin_users: set[str], idle_timeout: float = 8 * 3600, max_sessions: int = 50):
-        self._login = login
-        self._logout = logout
-        self._open = open_session
+    def __init__(self, storage: Storage, horilla: HorillaAuth | Any, *, admin_users: set[str],
+                 idle_timeout: float = 8 * 3600, max_sessions: int = 10_000):
+        self.storage = storage
+        self.horilla = horilla
         self.admin_users = {u.lower() for u in admin_users}
         self.idle_timeout = idle_timeout
         self.max_sessions = max_sessions
-        self._sessions: dict[str, Session] = {}
-        self._lock = asyncio.Lock()
 
-    async def login(self, username: str, password: str) -> Session:
+    async def login(self, username: str, password: str) -> tuple[str, User]:
+        """Returns the browser's session token and the user."""
         username = username.strip()
         if not username or not password:
             raise AuthError("Enter your username and password.", 400)
-        await self._expire_idle()
-        if len(self._sessions) >= self.max_sessions:
+        await self.expire_idle()
+        if await self.storage.count_sessions() >= self.max_sessions:
             raise AuthError("Too many people are signed in right now. Try again later.", 503)
-        login = await self._login(username, password)
+        login = await self.horilla.login(username, password)
         employee = login.employee or {}
         user = User(username=username, name=employee.get("full_name") or username,
                     employee_id=employee.get("id"), role=login.role,
                     is_admin=username.lower() in self.admin_users)
-        try:
-            agent, close = await self._open(user, login)
-        except Exception:
-            log.exception("could not start a session for %s", username)
-            if login.refresh:
-                await self._logout(login.refresh)
-            raise AuthError("Signed in to Horilla, but the assistant could not start. "
-                            "Check the API logs.", 503) from None
-        session = Session(token=secrets.token_urlsafe(32), user=user, agent=agent, close=close,
-                          refresh=login.refresh)
-        self._sessions[session.token] = session
-        return session
+        token = secrets.token_urlsafe(32)
+        await self.storage.save_session(SessionRecord(
+            token_hash=hash_token(token), user=user.public(),
+            tokens=Tokens(login.access, login.refresh, login.employee)))
+        return token, user
 
-    def get(self, token: str | None) -> Session | None:
-        session = self._sessions.get(token or "")
-        if session is None:
+    async def get(self, token: str | None) -> Session | None:
+        if not token:
             return None
-        if time.monotonic() - session.last_seen > self.idle_timeout:
-            return None  # closed by the next _expire_idle
-        session.last_seen = time.monotonic()
-        return session
+        token_hash = hash_token(token)
+        record = await self.storage.get_session(token_hash)
+        if record is None:
+            return None
+        now = time.time()
+        if now - record.last_seen > self.idle_timeout:
+            await self._end(record)
+            await self.storage.delete_session(token_hash)
+            return None
+        if now - record.last_seen > TOUCH_EVERY:
+            await self.storage.touch_session(token_hash, now)
+        return Session(token_hash=token_hash, user=User(**record.user))
+
+    async def horilla_user(self, session: Session) -> dict[str, Any] | None:
+        """The user's Horilla credentials for tool calls, renewing the access token first if
+        it's about to expire. None if the session has ended."""
+
+        def stale(t: Tokens) -> bool:
+            exp = token_expiry(t.access)
+            return exp is not None and exp - time.time() < REFRESH_MARGIN
+
+        async def refresh(t: Tokens) -> Tokens:
+            if not t.refresh:
+                raise AuthError("Your Horilla session has ended. Sign in again.")
+            access, new_refresh = await self.horilla.refresh(t.refresh)
+            return Tokens(access, new_refresh, t.employee)
+
+        try:
+            tokens = await self.storage.fresh_tokens(session.token_hash, stale, refresh)
+        except AuthError:
+            await self.storage.delete_session(session.token_hash)
+            return None
+        if tokens is None:
+            return None
+        return {"token": tokens.access, "employee": tokens.employee}
 
     async def logout(self, token: str) -> None:
-        session = self._sessions.pop(token, None)
-        if session:
-            await self._end(session)
+        record = await self.storage.delete_session(hash_token(token))
+        if record:
+            await self._end(record)
 
-    async def close_all(self) -> None:
-        sessions, self._sessions = list(self._sessions.values()), {}
-        for s in sessions:
-            await self._end(s, horilla_logout=False)
+    async def expire_idle(self) -> None:
+        for record in await self.storage.pop_idle_sessions(time.time() - self.idle_timeout):
+            await self._end(record)
 
-    async def _expire_idle(self) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            stale = [t for t, s in self._sessions.items() if now - s.last_seen > self.idle_timeout]
-            for token in stale:
-                await self._end(self._sessions.pop(token))
-
-    async def _end(self, session: Session, horilla_logout: bool = True) -> None:
-        try:
-            await session.close()
-        except Exception:
-            log.exception("closing the session for %s failed", session.user.username)
-        if horilla_logout and session.refresh:
-            await self._logout(session.refresh)
-
-    def __len__(self) -> int:
-        return len(self._sessions)
+    async def _end(self, record: SessionRecord) -> None:
+        if record.tokens.refresh:
+            await self.horilla.logout(record.tokens.refresh)

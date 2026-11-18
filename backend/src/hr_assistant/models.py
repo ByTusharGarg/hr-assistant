@@ -12,9 +12,10 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True)
@@ -73,13 +74,47 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-")[:64] or "model"
 
 
-class SettingsStore:
-    def __init__(self, path: Path, defaults: dict[str, Any] | None = None):
+class SettingsBackend(Protocol):
+    def load_settings(self) -> dict[str, Any] | None: ...
+    def save_settings(self, data: dict[str, Any]) -> None: ...
+
+
+class _FileBackend:
+    def __init__(self, path: Path):
         self.path = path
+
+    def load_settings(self) -> dict[str, Any] | None:
+        return json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else None
+
+    def save_settings(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+
+class SettingsStore:
+    """The models and provider credentials. `backend` is a JSON file path or a storage
+    (storage.PostgresStorage when several API servers share settings); `reload()` picks up
+    changes another server saved."""
+
+    def __init__(self, backend: Path | SettingsBackend, defaults: dict[str, Any] | None = None,
+                 max_age: float = 5.0):
+        self.backend = _FileBackend(backend) if isinstance(backend, Path) else backend
+        self.max_age = max_age
         self._lock = threading.Lock()
-        self._data = defaults or default_settings()
-        if path.is_file():
-            self._data = self._validate(json.loads(path.read_text(encoding="utf-8")), keep_keys=None)
+        self._defaults = defaults or default_settings()
+        self._data = self._defaults
+        self._loaded_at = 0.0
+        self.reload(force=True)
+
+    def reload(self, force: bool = False) -> None:
+        """Re-read the saved settings if the copy in memory is older than `max_age` seconds."""
+        if not force and time.monotonic() - self._loaded_at < self.max_age:
+            return
+        saved = self.backend.load_settings()
+        self._data = self._validate(saved, keep_keys=None) if saved else self._defaults
+        self._loaded_at = time.monotonic()
 
     # ---- reading -------------------------------------------------------------
 
@@ -140,12 +175,11 @@ class SettingsStore:
         """Apply settings from the UI. For each provider, an omitted or null api_key keeps
         the stored key, an empty string removes it."""
         with self._lock:
+            self.reload(force=True)  # keep keys another server saved in the meantime
             data = self._validate(payload, keep_keys=self._data["providers"])
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            tmp.replace(self.path)
+            self.backend.save_settings(data)
             self._data = data
+            self._loaded_at = time.monotonic()
         return self.public()
 
     @staticmethod

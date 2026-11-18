@@ -43,7 +43,15 @@ class Settings:
     horilla_url: str = "http://localhost:8000"
     admin_users: set[str] = field(default_factory=lambda: {"admin"})  # may change Settings
     session_idle_minutes: int = 480
-    max_sessions: int = 50  # one horilla-mcp process each
+    max_sessions: int = 10_000
+    # Shared state for running several API servers: Postgres for sessions, conversations
+    # and Settings. Unset: everything stays in this process (one server only).
+    database_url: str | None = None
+    session_secret: str | None = None  # encrypts Horilla tokens and API keys in Postgres
+    # horilla-mcp as a shared HTTP service (`horilla-mcp --http --delegated`). Unset: the API
+    # starts one horilla-mcp over stdio, also in delegated mode.
+    mcp_url: str | None = None
+    mcp_token: str | None = None
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:3000"])
 
     @classmethod
@@ -62,6 +70,10 @@ class Settings:
             s.admin_users = {u.strip() for u in users.split(",") if u.strip()}
         s.session_idle_minutes = int(os.environ.get("SESSION_IDLE_MINUTES", s.session_idle_minutes))
         s.max_sessions = int(os.environ.get("MAX_SESSIONS", s.max_sessions))
+        s.database_url = os.environ.get("DATABASE_URL") or None
+        s.session_secret = os.environ.get("SESSION_SECRET") or None
+        s.mcp_url = os.environ.get("HORILLA_MCP_URL") or None
+        s.mcp_token = os.environ.get("HORILLA_MCP_TOKEN") or None
         if origins := os.environ.get("CORS_ORIGINS"):
             s.cors_origins = [o.strip() for o in origins.split(",") if o.strip()]
         return s

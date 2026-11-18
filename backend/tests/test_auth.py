@@ -1,26 +1,37 @@
-"""Sign-in and per-user sessions, offline: fake Horilla logins and fake agents."""
+"""Sign-in, sessions, per-user tool calls and shared state, offline.
+
+A fake Horilla handles login, refresh and logout; a fake MCP session records which
+user's token each tool call carried. The Postgres tests run only when TEST_DATABASE_URL
+points at a database (they use their own schema, hr_assistant_test, and drop it first).
+"""
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
-import shutil
-from pathlib import Path
+import os
+import sys
+import time
 
 import httpx
 import pytest
 
-from hr_assistant.api import create_app, mcp_session_opener
-from hr_assistant.auth import AuthError, HorillaAuth, Login, SessionManager, User
+from hr_assistant.api import create_app
+from hr_assistant.auth import AuthError, HorillaAuth, Login
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever
 from hr_assistant.models import SettingsStore
+from hr_assistant.storage import MemoryStorage, PostgresStorage
+from hr_assistant.tools import DELEGATED_TOKEN, ToolBox
 
-from test_agent import FakeModel, make_agent, text, tool_use
+from test_agent import FakeMCP, FakeModel, text, tool_use
 
 pytestmark = pytest.mark.anyio
 
 PASSWORD = "Horilla@Demo1"
-EMPLOYEES = {"admin": (1, "Adam Admin", "hrexec"), "emma.lee": (7, "Emma Lee", "employee")}
+EMPLOYEES = {"admin": (1, "Adam Admin", "hrexec"), "emma.lee": (8, "Emma Lee", "employee")}
+APPLY = [tool_use("t1", "apply_leave", {"leave_type_id": 1, "start_date": "2026-12-15"})]
 
 
 @pytest.fixture
@@ -28,47 +39,75 @@ def anyio_backend():
     return "asyncio"
 
 
+def jwt(subject: str, ttl: float) -> str:
+    """A token shaped like Horilla's, expiring in `ttl` seconds (signature not checked here)."""
+    body = base64.urlsafe_b64encode(json.dumps({"sub": subject, "exp": time.time() + ttl}).encode())
+    return f"h.{body.decode().rstrip('=')}.s"
+
+
 class FakeHorilla:
-    def __init__(self):
+    def __init__(self, access_ttl: float = 3600):
+        self.access_ttl = access_ttl
         self.logouts: list[str] = []
+        self.refreshes: list[str] = []
+        self.refresh_fails = False
+        self.counter = 0
 
     async def login(self, username, password):
         if username not in EMPLOYEES or password != PASSWORD:
             raise AuthError("Wrong username or password.")
         emp_id, name, role = EMPLOYEES[username]
-        return Login(access=f"a-{username}", refresh=f"r-{username}",
+        return Login(access=jwt(username, self.access_ttl), refresh=f"r-{username}-0",
                      employee={"id": emp_id, "full_name": name}, role=role)
 
-    async def logout(self, refresh):
-        self.logouts.append(refresh)
+    async def refresh(self, refresh_token):
+        self.refreshes.append(refresh_token)
+        if self.refresh_fails:
+            raise AuthError("Your Horilla session has ended. Sign in again.")
+        self.counter += 1
+        user = refresh_token.split("-")[1] if refresh_token.count("-") >= 2 else "x"
+        return jwt(f"{user}#{self.counter}", 3600), f"r-{user}-{self.counter}"
+
+    async def logout(self, refresh_token):
+        self.logouts.append(refresh_token)
+
+
+async def make_toolbox(mcp):
+    return await ToolBox(mcp, KeywordRetriever.from_file(BACKEND_DIR / "data" / "handbook.md")).load()
 
 
 class Harness:
-    """An app whose sessions each get a scripted agent; records what was opened and closed."""
+    """One app (one API server) over a given storage."""
 
-    def __init__(self, store, model_turns=(), fail_open=False, idle_timeout=3600):
-        self.horilla = FakeHorilla()
-        self.opened: list[tuple[str, str]] = []
-        self.closed: list[str] = []
-        self.model_turns = model_turns
-        self.fail_open = fail_open
-        self.sessions = SessionManager(self.horilla.login, self.horilla.logout, self.open,
-                                       admin_users={"admin"}, idle_timeout=idle_timeout)
-        self.app = create_app(Settings(), store=store, sessions=self.sessions)
+    def __init__(self, storage, store, *turns, horilla=None, idle_minutes=480, mcp=None):
+        self.horilla = horilla or FakeHorilla()
+        self.mcp = mcp or FakeMCP()
+        self.model = FakeModel(*turns)
+        self.storage = storage
+        settings = Settings()
+        settings.session_idle_minutes = idle_minutes
+        self.toolbox = None
+        self.app = None
+        self._args = (settings, store)
 
-    async def open(self, user, login):
-        if self.fail_open:
-            raise RuntimeError("horilla-mcp failed to start")
-        self.opened.append((user.username, login.access))
-        agent, _ = await make_agent(FakeModel(*self.model_turns),
-                                    KeywordRetriever.from_file(BACKEND_DIR / "data" / "handbook.md"))
+    async def __aenter__(self):
+        settings, store = self._args
+        self.toolbox = await make_toolbox(self.mcp)
+        self.app = create_app(settings, storage=self.storage, horilla=self.horilla,
+                              toolbox=self.toolbox, model=self.model, store=store)
+        self._lifespan = self.app.router.lifespan_context(self.app)
+        await self._lifespan.__aenter__()
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://t")
+        return self
 
-        async def close():
-            self.closed.append(user.username)
-        return agent, close
+    async def __aexit__(self, *exc):
+        await self.client.aclose()
+        await self._lifespan.__aexit__(*exc)
 
-    def client(self):
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://t")
+    async def sign_in(self, username, password=PASSWORD):
+        r = await self.client.post("/api/auth/login", json={"username": username, "password": password})
+        assert r.status_code == 200, r.text
+        return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
 @pytest.fixture
@@ -76,35 +115,35 @@ def store(tmp_path):
     return SettingsStore(tmp_path / "settings.json")
 
 
-async def sign_in(c, username, password=PASSWORD):
-    r = await c.post("/api/auth/login", json={"username": username, "password": password})
-    assert r.status_code == 200, r.text
-    return {"Authorization": f"Bearer {r.json()['token']}"}
+@pytest.fixture
+def memory():
+    return MemoryStorage()
 
 
 def sse(r):
     return [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
 
 
-async def test_login_returns_user_and_never_the_horilla_tokens(store):
-    h = Harness(store)
-    async with h.client() as c:
-        r = await c.post("/api/auth/login", json={"username": "emma.lee", "password": PASSWORD})
+# ---- sign-in -------------------------------------------------------------------------
+
+
+async def test_login_returns_user_and_never_the_horilla_tokens(memory, store):
+    async with Harness(memory, store) as h:
+        r = await h.client.post("/api/auth/login", json={"username": "emma.lee", "password": PASSWORD})
         body = r.json()
-        assert body["user"] == {"username": "emma.lee", "name": "Emma Lee", "employee_id": 7,
+        assert body["user"] == {"username": "emma.lee", "name": "Emma Lee", "employee_id": 8,
                                 "role": "employee", "is_admin": False}
-        assert "a-emma.lee" not in r.text and "r-emma.lee" not in r.text
-        me = await c.get("/api/auth/me", headers={"Authorization": f"Bearer {body['token']}"})
+        assert "r-emma.lee" not in r.text and "h." not in r.text
+        me = await h.client.get("/api/auth/me", headers={"Authorization": f"Bearer {body['token']}"})
         assert me.json()["name"] == "Emma Lee"
-    assert h.opened == [("emma.lee", "a-emma.lee")]  # the session runs with Emma's own token
+    record = next(iter(memory._sessions.values()))
+    assert body["token"] not in json.dumps(record.user)  # only a hash of the session token is kept
 
 
-async def test_wrong_password_is_401(store):
-    h = Harness(store)
-    async with h.client() as c:
-        r = await c.post("/api/auth/login", json={"username": "emma.lee", "password": "nope"})
+async def test_wrong_password_is_401(memory, store):
+    async with Harness(memory, store) as h:
+        r = await h.client.post("/api/auth/login", json={"username": "emma.lee", "password": "nope"})
     assert r.status_code == 401 and r.json()["detail"] == "Wrong username or password."
-    assert h.opened == []
 
 
 @pytest.mark.parametrize("method,path,body", [
@@ -114,81 +153,107 @@ async def test_wrong_password_is_401(store):
     ("post", "/api/chat", {"message": "hi"}),
     ("post", "/api/chat/t1/confirm", {"approved": True}),
 ])
-async def test_endpoints_need_sign_in(store, method, path, body):
-    h = Harness(store)
-    async with h.client() as c:
+async def test_endpoints_need_sign_in(memory, store, method, path, body):
+    async with Harness(memory, store) as h:
         kwargs = {"json": body} if body is not None else {}
-        r = await getattr(c, method)(path, **kwargs)
-        r2 = await getattr(c, method)(path, headers={"Authorization": "Bearer made-up"}, **kwargs)
-    assert r.status_code == 401 and r2.status_code == 401
-    assert (await h.client().get("/api/health")).status_code == 200  # health stays public
+        r = await getattr(h.client, method)(path, **kwargs)
+        r2 = await getattr(h.client, method)(path, headers={"Authorization": "Bearer made-up"}, **kwargs)
+        assert r.status_code == 401 and r2.status_code == 401
+        assert (await h.client.get("/api/health")).status_code == 200  # health stays public
 
 
-async def test_settings_are_readable_by_all_but_saved_only_by_admins(store):
-    h = Harness(store)
+async def test_settings_are_readable_by_all_but_saved_only_by_admins(memory, store):
     update = {"providers": {"openai": {"api_key": "sk-openai-9876"}},
               "models": [{"id": "gpt", "label": "GPT", "provider": "openai", "model": "gpt-5"}],
               "default_model": "gpt"}
-    async with h.client() as c:
-        emma, admin = await sign_in(c, "emma.lee"), await sign_in(c, "admin")
-        denied = await c.put("/api/settings", json=update, headers=emma)
-        assert denied.status_code == 403
-        r = await c.put("/api/settings", json=update, headers=admin)
+    async with Harness(memory, store) as h:
+        emma, admin = await h.sign_in("emma.lee"), await h.sign_in("admin")
+        assert (await h.client.put("/api/settings", json=update, headers=emma)).status_code == 403
+        r = await h.client.put("/api/settings", json=update, headers=admin)
         assert r.status_code == 200 and "sk-openai-9876" not in r.text
-        got = (await c.get("/api/settings", headers=emma)).json()
+        got = (await h.client.get("/api/settings", headers=emma)).json()
         assert got == r.json() and got["default_model"] == "gpt"
-        bad = await c.put("/api/settings", json={"models": []}, headers=admin)
+        bad = await h.client.put("/api/settings", json={"models": []}, headers=admin)
         assert bad.status_code == 422 and "at least one model" in bad.json()["detail"]
-        assert (await c.get("/api/health")).json() == {"ok": True, "model": "GPT"}
+        assert (await h.client.get("/api/health")).json() == {"ok": True, "model": "GPT"}
 
 
-async def test_each_user_has_their_own_conversations(store):
-    h = Harness(store, model_turns=[[tool_use("t1", "apply_leave", {"leave_type_id": 1})]])
-    async with h.client() as c:
-        emma, admin = await sign_in(c, "emma.lee"), await sign_in(c, "admin")
-        r = await c.post("/api/chat", json={"message": "apply", "thread_id": "th1"}, headers=emma)
+# ---- acting as the signed-in user ----------------------------------------------------------
+
+
+async def test_tool_calls_carry_the_signed_in_users_own_token(memory, store):
+    turns = ([tool_use("b1", "get_my_leave_balance", {})], [text("You have 4 days.")])
+    async with Harness(memory, store, *turns) as h:
+        emma = await h.sign_in("emma.lee")
+        r = await h.client.post("/api/chat", json={"message": "balance?"}, headers=emma)
+        assert {"type": "text", "text": "You have 4 days."} in sse(r)
+    meta = h.mcp.metas[-1]
+    assert json.loads(base64.urlsafe_b64decode(meta[DELEGATED_TOKEN].split(".")[1] + "=="))["sub"] == "emma.lee"
+    assert meta["horilla-mcp/employee"] == {"id": 8, "full_name": "Emma Lee"}
+
+
+async def test_conversations_are_private_to_their_owner(memory, store):
+    async with Harness(memory, store, APPLY) as h:
+        emma, admin = await h.sign_in("emma.lee"), await h.sign_in("admin")
+        r = await h.client.post("/api/chat", json={"message": "apply", "thread_id": "th1"}, headers=emma)
         assert any(e["type"] == "confirm" for e in sse(r))
-        # Another user can't approve (or read) Emma's pending action, even with her thread id.
-        r = await c.post("/api/chat/th1/confirm", json={"approved": True}, headers=admin)
-        assert sse(r)[1] == {"type": "error", "message": "Nothing is waiting for confirmation."}
+        # Another user can neither continue Emma's conversation nor approve her pending action.
+        assert (await h.client.post("/api/chat", json={"message": "hi", "thread_id": "th1"},
+                                    headers=admin)).status_code == 404
+        assert (await h.client.post("/api/chat/th1/confirm", json={"approved": True},
+                                    headers=admin)).status_code == 404
+    assert h.mcp.calls == []
 
 
-async def test_logout_ends_the_session_and_the_horilla_token(store):
-    h = Harness(store, model_turns=[[text("hi")]])
-    async with h.client() as c:
-        emma = await sign_in(c, "emma.lee")
-        assert (await c.post("/api/auth/logout", headers=emma)).status_code == 204
-        assert (await c.get("/api/auth/me", headers=emma)).status_code == 401
-    assert h.closed == ["emma.lee"] and h.horilla.logouts == ["r-emma.lee"]
+async def test_expiring_access_token_is_renewed_before_the_call(memory, store):
+    horilla = FakeHorilla(access_ttl=30)  # inside the renewal margin
+    turns = ([tool_use("b1", "get_my_leave_balance", {})], [text("ok")])
+    async with Harness(memory, store, *turns, horilla=horilla) as h:
+        emma = await h.sign_in("emma.lee")
+        await h.client.post("/api/chat", json={"message": "balance?"}, headers=emma)
+    assert horilla.refreshes == ["r-emma.lee-0"]
+    sub = json.loads(base64.urlsafe_b64decode(h.mcp.metas[-1][DELEGATED_TOKEN].split(".")[1] + "=="))["sub"]
+    assert sub == "emma.lee#1"
+    record = next(iter(memory._sessions.values()))
+    assert record.tokens.refresh == "r-emma.lee-1"  # the rotated refresh token was kept
 
 
-async def test_idle_sessions_expire(store):
-    h = Harness(store, idle_timeout=0)
-    async with h.client() as c:
-        emma = await sign_in(c, "emma.lee")
-        assert (await c.get("/api/auth/me", headers=emma)).status_code == 401
-        await sign_in(c, "admin")  # the next login clears expired sessions
-    assert h.closed == ["emma.lee"]
+async def test_failed_renewal_signs_the_user_out(memory, store):
+    horilla = FakeHorilla(access_ttl=30)
+    horilla.refresh_fails = True
+    async with Harness(memory, store, [text("hi")], horilla=horilla) as h:
+        emma = await h.sign_in("emma.lee")
+        r = await h.client.post("/api/chat", json={"message": "hi"}, headers=emma)
+        assert r.status_code == 401 and "Sign in again" in r.json()["detail"]
+        assert (await h.client.get("/api/auth/me", headers=emma)).status_code == 401
 
 
-async def test_shutdown_closes_every_session(store):
-    h = Harness(store)
-    async with h.app.router.lifespan_context(h.app):
-        async with h.client() as c:
-            await sign_in(c, "emma.lee")
-            await sign_in(c, "admin")
-    assert sorted(h.closed) == ["admin", "emma.lee"]
+async def test_concurrent_requests_renew_the_token_once(memory, store):
+    horilla = FakeHorilla(access_ttl=30)
+    async with Harness(memory, store, horilla=horilla) as h:
+        emma = await h.sign_in("emma.lee")
+        session = await h.app.state.sessions.get(emma["Authorization"][7:])
+        users = await asyncio.gather(*(h.app.state.sessions.horilla_user(session) for _ in range(5)))
+    assert len(horilla.refreshes) == 1 and len({u["token"] for u in users}) == 1
 
 
-async def test_session_that_fails_to_start_gives_503_and_releases_the_token(store):
-    h = Harness(store, fail_open=True)
-    async with h.client() as c:
-        r = await c.post("/api/auth/login", json={"username": "emma.lee", "password": PASSWORD})
-    assert r.status_code == 503 and "could not start" in r.json()["detail"]
-    assert h.horilla.logouts == ["r-emma.lee"] and len(h.sessions) == 0
+async def test_logout_ends_the_session_and_the_horilla_token(memory, store):
+    async with Harness(memory, store) as h:
+        emma = await h.sign_in("emma.lee")
+        assert (await h.client.post("/api/auth/logout", headers=emma)).status_code == 204
+        assert (await h.client.get("/api/auth/me", headers=emma)).status_code == 401
+    assert h.horilla.logouts == ["r-emma.lee-0"]
 
 
-# ---- Horilla's auth endpoints ----------------------------------------------------
+async def test_idle_sessions_expire(memory, store):
+    async with Harness(memory, store, idle_minutes=0) as h:
+        emma = await h.sign_in("emma.lee")
+        await asyncio.sleep(0.01)
+        assert (await h.client.get("/api/auth/me", headers=emma)).status_code == 401
+    assert h.horilla.logouts == ["r-emma.lee-0"]
+
+
+# ---- Horilla's auth endpoints ------------------------------------------------------------
 
 
 def horilla_responding(status, body=None):
@@ -212,19 +277,114 @@ async def test_horilla_login_parses_role_and_maps_errors():
             await auth.login("x", "y")
 
 
-# ---- the real horilla-mcp process -------------------------------------------------
+async def test_horilla_refresh_returns_rotated_tokens():
+    auth, seen = horilla_responding(200, {"access": "A2", "refresh": "R2"})
+    assert await auth.refresh("R1") == ("A2", "R2")
+    assert json.loads(seen[0].content) == {"refresh": "R1"}
+    auth, _ = horilla_responding(401)
+    with pytest.raises(AuthError, match="Sign in again"):
+        await auth.refresh("R1")
 
 
-async def test_opener_starts_and_stops_a_real_horilla_mcp_process(store):
-    """Spawns the installed horilla-mcp with token env vars (listing tools needs no Horilla)."""
-    settings = Settings()
-    if not Path(settings.mcp_command).is_file() and not shutil.which(settings.mcp_command):
-        pytest.skip("horilla-mcp is not installed")
-    open_session = mcp_session_opener(settings, store, KeywordRetriever.from_file(settings.handbook_path))
-    user = User("emma.lee", "Emma Lee", 7, "employee", False)
-    agent, close = await open_session(user, Login("access", "refresh", {"id": 7}, "employee"))
+# ---- several API servers sharing Postgres ------------------------------------------------
+
+TEST_DB = os.environ.get("TEST_DATABASE_URL")
+needs_db = pytest.mark.skipif(not TEST_DB, reason="set TEST_DATABASE_URL to run the Postgres tests")
+SECRET = "test-secret-" + "x" * 32
+
+
+@pytest.fixture
+def pg_backend():
+    # psycopg's async driver can't use Windows' default (Proactor) event loop.
+    if sys.platform == "win32":
+        return "asyncio", {"loop_factory": asyncio.SelectorEventLoop}
+    return "asyncio"
+
+
+@pytest.fixture
+def pg_dsn():
+    import psycopg
+
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS hr_assistant_test CASCADE")
+        conn.execute("CREATE SCHEMA hr_assistant_test")
+    sep = "&" if "?" in TEST_DB else "?"
+    return f"{TEST_DB}{sep}options=-csearch_path%3Dhr_assistant_test"
+
+
+def run(coro):
+    loop = asyncio.SelectorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
     try:
-        names = {d["name"] for d in agent.toolbox.definitions}
-        assert {"apply_leave", "get_my_leave_balance", "search_handbook"} <= names
+        return loop.run_until_complete(coro)
     finally:
-        await close()
+        loop.close()
+
+
+@needs_db
+def test_two_servers_share_sessions_conversations_and_settings(pg_dsn):
+    async def scenario():
+        a_store, b_store = PostgresStorage(pg_dsn, SECRET), PostgresStorage(pg_dsn, SECRET)
+        horilla = FakeHorilla()
+        async with Harness(a_store, None, APPLY, horilla=horilla) as a, \
+                Harness(b_store, None, [text("Done, request sent.")], horilla=horilla) as b:
+            emma = await a.sign_in("emma.lee")
+            admin = await b.sign_in("admin")
+            # The session made on server A works on server B.
+            assert (await b.client.get("/api/auth/me", headers=emma)).json()["name"] == "Emma Lee"
+            # Emma asks on A; the approval card comes back from A...
+            r = await a.client.post("/api/chat", json={"message": "apply", "thread_id": "th1"}, headers=emma)
+            assert any(e["type"] == "confirm" for e in sse(r))
+            # ...and she approves through B, which finds the pending action in Postgres.
+            r = await b.client.post("/api/chat/th1/confirm", json={"approved": True}, headers=emma)
+            events = sse(r)
+            assert {"type": "text", "text": "Done, request sent."} in events, events
+            assert b.mcp.calls == [("apply_leave", {"leave_type_id": 1, "start_date": "2026-12-15"})]
+            # Her conversation stays hers on every server.
+            assert (await a.client.post("/api/chat/th1/confirm", json={"approved": True},
+                                        headers=admin)).status_code == 404
+            # Settings saved on B are what A serves.
+            update = {"models": [{"id": "gpt", "label": "GPT", "provider": "openai", "model": "gpt-5"}],
+                      "default_model": "gpt", "providers": {"openai": {"api_key": "sk-openai-9876"}}}
+            assert (await b.client.put("/api/settings", json=update, headers=admin)).status_code == 200
+            saved = a_store.load_settings()
+            # Sign-out on A ends the session everywhere.
+            await a.client.post("/api/auth/logout", headers=emma)
+            assert (await b.client.get("/api/auth/me", headers=emma)).status_code == 401
+        return saved
+
+    saved = run(scenario())
+    assert saved["default_model"] == "gpt" and saved["providers"]["openai"]["api_key"] == "sk-openai-9876"
+
+
+@needs_db
+def test_secrets_are_encrypted_and_tokens_stay_out_of_checkpoints(pg_dsn):
+    import psycopg
+
+    async def scenario():
+        storage = PostgresStorage(pg_dsn, SECRET)
+        async with Harness(storage, None, APPLY) as h:
+            emma = await h.sign_in("emma.lee")
+            await h.client.post("/api/chat", json={"message": "apply", "thread_id": "th9"}, headers=emma)
+            await h.client.put("/api/settings", headers=await h.sign_in("admin"), json={
+                "models": [{"id": "gpt", "label": "GPT", "provider": "openai", "model": "gpt-5"}],
+                "default_model": "gpt", "providers": {"openai": {"api_key": "sk-openai-9876"}}})
+
+    run(scenario())
+    with psycopg.connect(pg_dsn) as conn:
+        dump = " ".join(str(row) for table in ("hr_sessions", "hr_settings", "checkpoints",
+                                               "checkpoint_blobs", "checkpoint_writes")
+                        for row in conn.execute(f"SELECT * FROM {table}").fetchall())
+    assert "r-emma.lee-0" not in dump and "sk-openai-9876" not in dump
+    assert "h." + "ey" not in dump and "__horilla_user" not in dump
+    assert "th9" in dump  # the conversation itself is there
+
+
+@needs_db
+def test_wrong_secret_treats_sessions_as_signed_out(pg_dsn):
+    async def scenario():
+        async with Harness(PostgresStorage(pg_dsn, SECRET), None) as a:
+            emma = await a.sign_in("emma.lee")
+        async with Harness(PostgresStorage(pg_dsn, "another-secret-" + "y" * 32), None) as b:
+            return (await b.client.get("/api/auth/me", headers=emma)).status_code
+
+    assert run(scenario()) == 401

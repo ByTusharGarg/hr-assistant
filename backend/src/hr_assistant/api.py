@@ -13,6 +13,11 @@ Everything except login and health needs `Authorization: Bearer <token>`.
 Both chat endpoints stream `data: <json>` events: thread, model (which model is
 answering), text, tool_start, tool_end, tool_skipped, confirm (an action awaits
 approval), retry, error, done.
+
+The server holds no state of its own when DATABASE_URL is set: sessions, conversations
+(LangGraph checkpoints, including pending approvals) and Settings are in Postgres, and
+horilla-mcp runs in delegated mode, taking the user's Horilla token with each call. So
+any number of copies can run behind a load balancer, without sticky sessions.
 """
 
 from __future__ import annotations
@@ -22,8 +27,10 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,12 +38,13 @@ from fastapi.responses import StreamingResponse
 from mcp import Client, StdioServerParameters
 from pydantic import BaseModel, Field
 
-from .agent import Agent
-from .auth import AuthError, HorillaAuth, Login, OpenSession, Session, SessionManager, User
+from .agent import Agent, ModelFn
+from .auth import AuthError, HorillaAuth, Session, SessionManager
 from .config import Settings
-from .handbook import KeywordRetriever, Retriever
+from .handbook import KeywordRetriever
 from .llm import ModelRouter
 from .models import SettingsError, SettingsStore, default_settings
+from .storage import MemoryStorage, PostgresStorage, Storage
 from .tools import ToolBox
 
 log = logging.getLogger(__name__)
@@ -49,7 +57,7 @@ class LoginRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    thread_id: str | None = Field(default=None, max_length=64)
+    thread_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     model_id: str | None = Field(default=None, max_length=64)
 
 
@@ -65,74 +73,57 @@ def _sse(events: AsyncIterator[dict]) -> StreamingResponse:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def mcp_session_opener(settings: Settings, store: SettingsStore, retriever: Retriever) -> OpenSession:
-    """Start horilla-mcp for one signed-in user, with that user's Horilla tokens, and build
-    their agent. The MCP client runs in a task of its own because its context must be
-    entered and exited in the same task, and a session ends in a different request."""
-    router = ModelRouter(store, settings)
-
-    async def open_session(user: User, login: Login):
-        env = {
-            "HORILLA_URL": settings.horilla_url,
-            "HORILLA_ACCESS_TOKEN": login.access,
-            "HORILLA_REFRESH_TOKEN": login.refresh or "",
-            "HORILLA_EMPLOYEE": json.dumps(login.employee or {}),
-        }
-        params = StdioServerParameters(command=settings.mcp_command, env=env)
-        ready: asyncio.Future[Agent] = asyncio.get_running_loop().create_future()
-        stop = asyncio.Event()
-
-        async def run() -> None:
-            try:
-                async with Client(params) as mcp:
-                    toolbox = await ToolBox(mcp, retriever).load()
-                    ready.set_result(Agent(router, toolbox, settings))
-                    await stop.wait()
-            except Exception as e:
-                if not ready.done():
-                    ready.set_exception(e)
-                else:
-                    log.exception("horilla-mcp session for %s ended with an error", user.username)
-
-        task = asyncio.create_task(run(), name=f"mcp:{user.username}")
-        try:
-            agent = await ready
-        except BaseException:
-            task.cancel()
-            raise
-
-        async def close() -> None:
-            stop.set()
-            try:
-                await asyncio.wait_for(task, timeout=10)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                task.cancel()
-
-        return agent, close
-
-    return open_session
+def make_storage(settings: Settings) -> Storage:
+    if settings.database_url:
+        if not settings.session_secret:
+            raise SystemExit("DATABASE_URL needs SESSION_SECRET (32+ random characters) to encrypt "
+                             "Horilla tokens and API keys at rest.")
+        return PostgresStorage(settings.database_url, settings.session_secret)
+    return MemoryStorage(settings.settings_path)
 
 
-def create_app(settings: Settings | None = None, *, store: SettingsStore | None = None,
-               sessions: SessionManager | None = None) -> FastAPI:
-    """Pass `sessions` (with fake login and session factories) to run without Horilla (tests)."""
+def mcp_transport(settings: Settings):
+    """horilla-mcp over HTTP when HORILLA_MCP_URL is set, else one stdio process; both in
+    delegated mode, so each call runs as the user whose token it carries."""
+    if settings.mcp_url:
+        import httpx2
+        from mcp.client.streamable_http import streamable_http_client
+
+        headers = {"Authorization": f"Bearer {settings.mcp_token}"} if settings.mcp_token else {}
+        http = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=120))
+        return streamable_http_client(settings.mcp_url, http_client=http)
+    return StdioServerParameters(command=settings.mcp_command, env={
+        "HORILLA_URL": settings.horilla_url, "HORILLA_MCP_DELEGATED": "1"})
+
+
+def create_app(settings: Settings | None = None, *, storage: Storage | None = None,
+               horilla=None, toolbox: ToolBox | None = None, model: ModelFn | None = None,
+               store: SettingsStore | None = None) -> FastAPI:
+    """Tests pass fakes for `horilla` (login), `toolbox` (MCP) and `model`."""
     settings = settings or Settings.from_env()
-    store = store or SettingsStore(settings.settings_path, default_settings(settings.model, settings.effort))
-    if sessions is None:
-        horilla = HorillaAuth(settings.horilla_url)
-        retriever = KeywordRetriever.from_file(settings.handbook_path)
-        sessions = SessionManager(horilla.login, horilla.logout,
-                                  mcp_session_opener(settings, store, retriever),
-                                  admin_users=settings.admin_users,
-                                  idle_timeout=settings.session_idle_minutes * 60,
-                                  max_sessions=settings.max_sessions)
+    storage = storage or make_storage(settings)
+    horilla = horilla or HorillaAuth(settings.horilla_url)
+    sessions = SessionManager(storage, horilla, admin_users=settings.admin_users,
+                              idle_timeout=settings.session_idle_minutes * 60,
+                              max_sessions=settings.max_sessions)
+    state: dict = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        try:
+        async with AsyncExitStack() as stack:
+            await storage.setup()
+            stack.push_async_callback(storage.close)
+            settings_store = store or SettingsStore(
+                storage, default_settings(settings.model, settings.effort))
+            tools = toolbox
+            if tools is None:
+                mcp = await stack.enter_async_context(Client(mcp_transport(settings)))
+                tools = await ToolBox(mcp, KeywordRetriever.from_file(settings.handbook_path)).load()
+            state["store"] = settings_store
+            state["agent"] = Agent(model or ModelRouter(settings_store, settings), tools, settings,
+                                   checkpointer=storage.checkpointer)
             yield
-        finally:
-            await sessions.close_all()
+        state.clear()
 
     app = FastAPI(title="HR Assistant", lifespan=lifespan)
     app.state.sessions = sessions
@@ -143,29 +134,41 @@ def create_app(settings: Settings | None = None, *, store: SettingsStore | None 
         auth = request.headers.get("authorization", "")
         return auth[7:].strip() if auth[:7].lower() == "bearer " else None
 
-    def current(request: Request) -> Session:
-        session = sessions.get(bearer(request))
+    async def current(request: Request) -> Session:
+        session = await sessions.get(bearer(request))
         if session is None:
             raise HTTPException(401, "Sign in to continue.", headers={"WWW-Authenticate": "Bearer"})
         return session
 
-    def admin(session: Session = Depends(current)) -> Session:
+    async def admin(session: Session = Depends(current)) -> Session:
         if not session.user.is_admin:
             raise HTTPException(403, "Only an admin can change Settings.")
         return session
 
+    async def settings_store() -> SettingsStore:
+        s = state["store"]
+        await asyncio.to_thread(s.reload)  # pick up changes saved by another server
+        return s
+
+    async def horilla_user(session: Session) -> dict:
+        user = await sessions.horilla_user(session)
+        if user is None:
+            raise HTTPException(401, "Your Horilla session has ended. Sign in again.",
+                                headers={"WWW-Authenticate": "Bearer"})
+        return user
+
     @app.get("/api/health")
     async def health():
-        default = store.get_model(None)
+        default = (await settings_store()).get_model(None)
         return {"ok": True, "model": default.label if default else None}
 
     @app.post("/api/auth/login")
     async def login(req: LoginRequest):
         try:
-            session = await sessions.login(req.username, req.password)
+            token, user = await sessions.login(req.username, req.password)
         except AuthError as e:
             raise HTTPException(e.status, str(e)) from None
-        return {"token": session.token, "user": session.user.public()}
+        return {"token": token, "user": user.public()}
 
     @app.get("/api/auth/me")
     async def me(session: Session = Depends(current)):
@@ -179,22 +182,32 @@ def create_app(settings: Settings | None = None, *, store: SettingsStore | None 
 
     @app.get("/api/settings")
     async def get_settings(_: Session = Depends(current)):
-        return store.public()
+        return (await settings_store()).public()
 
     @app.put("/api/settings")
     async def put_settings(payload: dict = Body(...), _: Session = Depends(admin)):
+        s = state["store"]
         try:
-            return store.update(payload)
+            return await asyncio.to_thread(s.update, payload)
         except SettingsError as e:
             raise HTTPException(status_code=422, detail=str(e)) from None
 
     @app.post("/api/chat")
     async def chat(req: ChatRequest, session: Session = Depends(current)):
-        return _sse(session.agent.chat(req.thread_id, req.message, req.model_id))
+        thread_id = req.thread_id or uuid.uuid4().hex
+        if not await storage.claim_thread(thread_id, session.user.username):
+            raise HTTPException(404, "Conversation not found.")
+        user = await horilla_user(session)
+        await settings_store()
+        return _sse(state["agent"].chat(thread_id, req.message, req.model_id, user=user))
 
     @app.post("/api/chat/{thread_id}/confirm")
     async def confirm(thread_id: str, req: ConfirmRequest, session: Session = Depends(current)):
-        return _sse(session.agent.confirm(thread_id, req.approved))
+        if await storage.thread_owner(thread_id) != session.user.username:
+            raise HTTPException(404, "Conversation not found.")
+        user = await horilla_user(session)
+        await settings_store()
+        return _sse(state["agent"].confirm(thread_id, req.approved, user=user))
 
     return app
 
@@ -206,7 +219,11 @@ def main() -> None:
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8100")))
     args = parser.parse_args()
-    uvicorn.run(create_app(), host=args.host, port=args.port)
+    settings = Settings.from_env()
+    loop = "auto"
+    if sys.platform == "win32" and settings.database_url:
+        loop = "asyncio:SelectorEventLoop"  # psycopg's async driver can't use Windows' Proactor loop
+    uvicorn.run(create_app(settings), host=args.host, port=args.port, loop=loop)
 
 
 if __name__ == "__main__":

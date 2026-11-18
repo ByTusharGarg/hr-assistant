@@ -13,6 +13,10 @@ from typing import Any, Protocol
 
 from .handbook import Retriever
 
+# horilla-mcp's _meta keys for running one call as a given user
+DELEGATED_TOKEN = "horilla-mcp/access-token"
+DELEGATED_EMPLOYEE = "horilla-mcp/employee"
+
 HANDBOOK_TOOL = {
     "name": "search_handbook",
     "description": (
@@ -42,7 +46,8 @@ class MCPSession(Protocol):
     """The part of mcp.Client this module uses (lets tests pass a fake or in-process client)."""
 
     async def list_tools(self) -> Any: ...
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any: ...
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *,
+                        meta: dict[str, Any] | None = None) -> Any: ...
 
 
 class ToolBox:
@@ -75,7 +80,9 @@ class ToolBox:
     def names(self) -> set[str]:
         return {d["name"] for d in self.definitions}
 
-    async def run(self, name: str, args: Any) -> ToolOutcome:
+    async def run(self, name: str, args: Any, user: dict | None = None) -> ToolOutcome:
+        """Run a tool. `user` ({"token", "employee"}) is the signed-in user's Horilla login;
+        horilla-mcp runs the call as that user (its delegated mode)."""
         if not isinstance(args, dict):
             return ToolOutcome(f"Tool input must be a JSON object, got {json.dumps(args)}", True)
         if name == "search_handbook":
@@ -89,8 +96,13 @@ class ToolBox:
                 [{"id": c.id, "section": c.section, "text": c.text} for c in hits], indent=1))
         if name not in self.names:
             return ToolOutcome(f"Unknown tool {name!r}.", True)
+        meta = None
+        if user and user.get("token"):
+            meta = {DELEGATED_TOKEN: user["token"]}
+            if user.get("employee"):
+                meta[DELEGATED_EMPLOYEE] = user["employee"]
         try:
-            result = await self.mcp.call_tool(name, args)
+            result = await self.mcp.call_tool(name, args, meta=meta)
         except Exception as e:  # transport failure, server crash
             return ToolOutcome(f"Could not reach the HR system: {e}", True)
         text = "\n".join(getattr(b, "text", "") for b in result.content) or "(no content)"
