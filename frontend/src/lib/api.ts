@@ -1,5 +1,5 @@
 import { clearToken, getToken, UnauthorizedError, type User } from "./auth.ts";
-import type { ServerEvent } from "./chat";
+import type { Conversation, SavedConversation, ServerEvent } from "./chat";
 import type { SettingsData, SettingsUpdate } from "./settings";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8100").replace(/\/$/, "");
@@ -65,6 +65,25 @@ export function sendMessage(message: string, threadId: string | null, modelId: s
 
 export function confirmActions(threadId: string, approved: boolean) {
   return post(`/api/chat/${encodeURIComponent(threadId)}/confirm`, { approved });
+}
+
+export async function listConversations(): Promise<Conversation[]> {
+  const res = await call("/api/conversations");
+  if (!res.ok) throw new Error(await detail(res, "Could not load conversations"));
+  return (await res.json()).conversations;
+}
+
+/** A saved conversation, or null when it doesn't exist (or isn't this user's). */
+export async function getConversation(id: string): Promise<SavedConversation | null> {
+  const res = await call(`/api/conversations/${encodeURIComponent(id)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(await detail(res, "Could not load the conversation"));
+  return res.json();
+}
+
+export async function deleteConversation(id: string): Promise<void> {
+  const res = await call(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error(await detail(res, "Could not delete the conversation"));
 }
 
 /** Sign in with a Horilla username and password; throws with the server's message. */

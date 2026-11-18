@@ -241,7 +241,15 @@ class ModelRouter:
 def _make_aisuite_client(provider: str, cfg: dict) -> Any:
     import aisuite  # imported lazily: only needed for non-Claude providers
 
-    return aisuite.Client(provider_configs={provider: dict(cfg)})
+    cfg = dict(cfg)
+    if provider == "ollama":
+        # A local model may first have to load into memory, then read the whole prompt
+        # (system + 15 tool definitions) before its first token: far past aisuite's 30 s.
+        cfg.setdefault("timeout", LOCAL_TIMEOUT)
+    return aisuite.Client(provider_configs={provider: cfg})
+
+
+LOCAL_TIMEOUT = 300.0  # seconds
 
 
 ModelFn = Callable[..., Awaitable[dict[str, Any]]]

@@ -52,6 +52,24 @@ def fernet_from_secret(secret: str) -> Fernet:
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest()))
 
 
+@dataclass
+class ThreadInfo:
+    """A conversation as the sidebar lists it."""
+
+    id: str
+    title: str
+    updated_at: float  # unix seconds
+
+
+def thread_title(message: str, limit: int = 80) -> str:
+    """A conversation's title: its first message on one line, cut at a word."""
+    text = " ".join(message.split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0] or text[:limit]
+    return cut.rstrip(" ,.;:") + "…"
+
+
 # refresh(current) -> new tokens; raises if the session can't be renewed
 Refresher = Callable[[Tokens], Awaitable[Tokens]]
 
@@ -71,8 +89,10 @@ class Storage(Protocol):
     async def fresh_tokens(self, token_hash: str, stale: Callable[[Tokens], bool],
                            refresh: Refresher) -> Tokens | None: ...
 
-    async def claim_thread(self, thread_id: str, username: str) -> bool: ...
+    async def claim_thread(self, thread_id: str, username: str, title: str = "") -> bool: ...
     async def thread_owner(self, thread_id: str) -> str | None: ...
+    async def list_threads(self, username: str, limit: int = 50) -> list[ThreadInfo]: ...
+    async def delete_thread(self, thread_id: str) -> None: ...
 
     def load_settings(self) -> dict[str, Any] | None: ...
     def save_settings(self, data: dict[str, Any]) -> None: ...
@@ -90,7 +110,8 @@ class MemoryStorage:
         self.checkpointer = InMemorySaver()
         self.settings_path = settings_path
         self._sessions: dict[str, SessionRecord] = {}
-        self._threads: dict[str, str] = {}
+        self._threads: dict[str, ThreadInfo] = {}
+        self._owners: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def setup(self) -> None:
@@ -130,12 +151,25 @@ class MemoryStorage:
                 record.tokens = await refresh(record.tokens)
             return record.tokens
 
-    async def claim_thread(self, thread_id: str, username: str) -> bool:
-        owner = self._threads.setdefault(thread_id, username)
-        return owner == username
+    async def claim_thread(self, thread_id: str, username: str, title: str = "") -> bool:
+        owner = self._owners.setdefault(thread_id, username)
+        if owner != username:
+            return False
+        info = self._threads.setdefault(thread_id, ThreadInfo(thread_id, title, time.time()))
+        info.updated_at = time.time()
+        return True
 
     async def thread_owner(self, thread_id: str) -> str | None:
-        return self._threads.get(thread_id)
+        return self._owners.get(thread_id)
+
+    async def list_threads(self, username: str, limit: int = 50) -> list[ThreadInfo]:
+        mine = [self._threads[t] for t, u in self._owners.items() if u == username]
+        return sorted(mine, key=lambda t: t.updated_at, reverse=True)[:limit]
+
+    async def delete_thread(self, thread_id: str) -> None:
+        self._owners.pop(thread_id, None)
+        self._threads.pop(thread_id, None)
+        await self.checkpointer.adelete_thread(thread_id)
 
     def load_settings(self) -> dict[str, Any] | None:
         if self.settings_path and self.settings_path.is_file():
@@ -168,7 +202,10 @@ CREATE TABLE IF NOT EXISTS hr_threads (
     username   text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS hr_threads_username ON hr_threads (username);
+ALTER TABLE hr_threads ADD COLUMN IF NOT EXISTS title text NOT NULL DEFAULT '';
+ALTER TABLE hr_threads ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+DROP INDEX IF EXISTS hr_threads_username;
+CREATE INDEX IF NOT EXISTS hr_threads_user_updated ON hr_threads (username, updated_at DESC);
 CREATE TABLE IF NOT EXISTS hr_settings (
     id         int PRIMARY KEY CHECK (id = 1),
     data       bytea NOT NULL,           -- Fernet-encrypted JSON (holds provider API keys)
@@ -284,11 +321,29 @@ class PostgresStorage:
 
     # -- conversations --
 
-    async def claim_thread(self, thread_id: str, username: str) -> bool:
+    async def claim_thread(self, thread_id: str, username: str, title: str = "") -> bool:
+        # New thread: insert it. The owner's thread: move it to the top of their list.
+        # Someone else's: no row comes back.
         async with self.pool.connection() as conn:
-            await conn.execute("INSERT INTO hr_threads (thread_id, username) VALUES (%s, %s) "
-                               "ON CONFLICT (thread_id) DO NOTHING", (thread_id, username))
-        return await self.thread_owner(thread_id) == username
+            cur = await conn.execute(
+                "INSERT INTO hr_threads (thread_id, username, title) VALUES (%s, %s, %s) "
+                "ON CONFLICT (thread_id) DO UPDATE SET updated_at = now() "
+                "WHERE hr_threads.username = EXCLUDED.username RETURNING username",
+                (thread_id, username, title))
+            return await cur.fetchone() is not None
+
+    async def list_threads(self, username: str, limit: int = 50) -> list[ThreadInfo]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT thread_id, title, extract(epoch FROM updated_at) AS ts FROM hr_threads "
+                "WHERE username = %s ORDER BY updated_at DESC LIMIT %s", (username, limit))
+            rows = await cur.fetchall()
+        return [ThreadInfo(r["thread_id"], r["title"], float(r["ts"])) for r in rows]
+
+    async def delete_thread(self, thread_id: str) -> None:
+        await self.checkpointer.adelete_thread(thread_id)
+        async with self.pool.connection() as conn:
+            await conn.execute("DELETE FROM hr_threads WHERE thread_id = %s", (thread_id,))
 
     async def thread_owner(self, thread_id: str) -> str | None:
         async with self.pool.connection() as conn:

@@ -5,6 +5,9 @@ GET  /api/auth/me                   the signed-in user
 POST /api/auth/logout
 POST /api/chat                      {"message": "...", "thread_id"?, "model_id"?}
 POST /api/chat/{thread_id}/confirm  {"approved": true|false}
+GET  /api/conversations             the signed-in user's conversations, newest first
+GET  /api/conversations/{id}        one conversation's turns and any pending approval
+DELETE /api/conversations/{id}
 GET  /api/settings                  providers (without secrets) and models
 PUT  /api/settings                  save providers, keys and models (admins only)
 GET  /api/health                    (no sign-in needed)
@@ -43,8 +46,9 @@ from .auth import AuthError, HorillaAuth, Session, SessionManager
 from .config import Settings
 from .handbook import KeywordRetriever
 from .llm import ModelRouter
+from .mcp_thread import ThreadedClient, needs_own_loop
 from .models import SettingsError, SettingsStore, default_settings
-from .storage import MemoryStorage, PostgresStorage, Storage
+from .storage import MemoryStorage, PostgresStorage, Storage, thread_title
 from .tools import ToolBox
 
 log = logging.getLogger(__name__)
@@ -117,7 +121,9 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
                 storage, default_settings(settings.model, settings.effort))
             tools = toolbox
             if tools is None:
-                mcp = await stack.enter_async_context(Client(mcp_transport(settings)))
+                transport = mcp_transport(settings)
+                client = ThreadedClient(transport) if needs_own_loop(transport) else Client(transport)
+                mcp = await stack.enter_async_context(client)
                 tools = await ToolBox(mcp, KeywordRetriever.from_file(settings.handbook_path)).load()
             state["store"] = settings_store
             state["agent"] = Agent(model or ModelRouter(settings_store, settings), tools, settings,
@@ -128,7 +134,7 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
     app = FastAPI(title="HR Assistant", lifespan=lifespan)
     app.state.sessions = sessions
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
-                       allow_methods=["GET", "POST", "PUT"], allow_headers=["*"])
+                       allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["*"])
 
     def bearer(request: Request) -> str | None:
         auth = request.headers.get("authorization", "")
@@ -195,16 +201,36 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
     @app.post("/api/chat")
     async def chat(req: ChatRequest, session: Session = Depends(current)):
         thread_id = req.thread_id or uuid.uuid4().hex
-        if not await storage.claim_thread(thread_id, session.user.username):
+        if not await storage.claim_thread(thread_id, session.user.username, thread_title(req.message)):
             raise HTTPException(404, "Conversation not found.")
         user = await horilla_user(session)
         await settings_store()
         return _sse(state["agent"].chat(thread_id, req.message, req.model_id, user=user))
 
-    @app.post("/api/chat/{thread_id}/confirm")
-    async def confirm(thread_id: str, req: ConfirmRequest, session: Session = Depends(current)):
+    async def own_thread(thread_id: str, session: Session) -> None:
         if await storage.thread_owner(thread_id) != session.user.username:
             raise HTTPException(404, "Conversation not found.")
+
+    @app.get("/api/conversations")
+    async def conversations(session: Session = Depends(current)):
+        threads = await storage.list_threads(session.user.username)
+        return {"conversations": [{"id": t.id, "title": t.title or "Untitled",
+                                   "updated_at": t.updated_at} for t in threads]}
+
+    @app.get("/api/conversations/{thread_id}")
+    async def conversation(thread_id: str, session: Session = Depends(current)):
+        await own_thread(thread_id, session)
+        return await state["agent"].history(thread_id)
+
+    @app.delete("/api/conversations/{thread_id}", status_code=204)
+    async def delete_conversation(thread_id: str, session: Session = Depends(current)):
+        await own_thread(thread_id, session)
+        await storage.delete_thread(thread_id)
+        return Response(status_code=204)
+
+    @app.post("/api/chat/{thread_id}/confirm")
+    async def confirm(thread_id: str, req: ConfirmRequest, session: Session = Depends(current)):
+        await own_thread(thread_id, session)
         user = await horilla_user(session)
         await settings_store()
         return _sse(state["agent"].confirm(thread_id, req.approved, user=user))

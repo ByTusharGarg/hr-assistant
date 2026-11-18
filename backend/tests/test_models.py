@@ -237,3 +237,11 @@ async def test_unknown_model_becomes_chat_error(store):
     events = [e async for e in agent.chat("t", "hi", model_id="gone")]
     assert [e["type"] for e in events] == ["thread", "error", "done"]
     assert "isn't configured" in events[1]["message"]
+
+
+def test_local_models_get_a_long_timeout():
+    from hr_assistant.llm import LOCAL_TIMEOUT, _make_aisuite_client
+
+    assert _make_aisuite_client("ollama", {"base_url": "http://127.0.0.1:11434"}).provider_configs == {
+        "ollama": {"base_url": "http://127.0.0.1:11434", "timeout": LOCAL_TIMEOUT}}
+    assert "timeout" not in _make_aisuite_client("openai", {"api_key": "sk-x"}).provider_configs["openai"]

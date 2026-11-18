@@ -152,6 +152,9 @@ async def test_wrong_password_is_401(memory, store):
     ("put", "/api/settings", {"models": []}),
     ("post", "/api/chat", {"message": "hi"}),
     ("post", "/api/chat/t1/confirm", {"approved": True}),
+    ("get", "/api/conversations", None),
+    ("get", "/api/conversations/t1", None),
+    ("delete", "/api/conversations/t1", None),
 ])
 async def test_endpoints_need_sign_in(memory, store, method, path, body):
     async with Harness(memory, store) as h:
@@ -203,6 +206,55 @@ async def test_conversations_are_private_to_their_owner(memory, store):
         assert (await h.client.post("/api/chat/th1/confirm", json={"approved": True},
                                     headers=admin)).status_code == 404
     assert h.mcp.calls == []
+
+
+async def test_conversations_are_listed_and_reloaded_for_their_owner_only(memory, store):
+    turns = ([tool_use("b1", "get_my_leave_balance", {})], [text("You have 4 days.")], APPLY)
+    async with Harness(memory, store, *turns) as h:
+        emma, admin = await h.sign_in("emma.lee"), await h.sign_in("admin")
+        await h.client.post("/api/chat", json={"message": "How much   leave do I have?", "thread_id": "a1"},
+                            headers=emma)
+        await h.client.post("/api/chat", json={"message": "Apply for leave on " + "the 15th " * 20,
+                                               "thread_id": "a2"}, headers=emma)
+        listed = (await h.client.get("/api/conversations", headers=emma)).json()["conversations"]
+        assert [c["id"] for c in listed] == ["a2", "a1"]  # newest first
+        assert listed[1]["title"] == "How much leave do I have?"
+        assert len(listed[0]["title"]) <= 81 and listed[0]["title"].endswith("…")
+
+        # Reloading a conversation gives back what the UI showed, without the date note.
+        a1 = (await h.client.get("/api/conversations/a1", headers=emma)).json()
+        assert a1["turns"] == [
+            {"role": "user", "text": "How much   leave do I have?"},
+            {"role": "assistant", "parts": [
+                {"kind": "tool", "id": "b1", "name": "get_my_leave_balance", "input": {}, "status": "done"},
+                {"kind": "text", "text": "You have 4 days."}]},
+        ]
+        assert a1["pending"] is None
+        # A conversation waiting for approval comes back with its card.
+        a2 = (await h.client.get("/api/conversations/a2", headers=emma)).json()
+        assert a2["pending"] == [{"id": "t1", "name": "apply_leave",
+                                  "input": {"leave_type_id": 1, "start_date": "2026-12-15"}}]
+
+        # Nobody else sees them.
+        assert (await h.client.get("/api/conversations", headers=admin)).json() == {"conversations": []}
+        assert (await h.client.get("/api/conversations/a1", headers=admin)).status_code == 404
+        assert (await h.client.delete("/api/conversations/a1", headers=admin)).status_code == 404
+
+        # Deleting removes it from the list and its history.
+        assert (await h.client.delete("/api/conversations/a1", headers=emma)).status_code == 204
+        listed = (await h.client.get("/api/conversations", headers=emma)).json()["conversations"]
+        assert [c["id"] for c in listed] == ["a2"]
+        assert (await h.client.get("/api/conversations/a1", headers=emma)).status_code == 404
+
+
+async def test_reloaded_conversation_marks_declined_actions(memory, store):
+    async with Harness(memory, store, APPLY, [text("OK, I won't apply.")]) as h:
+        emma = await h.sign_in("emma.lee")
+        await h.client.post("/api/chat", json={"message": "apply", "thread_id": "d1"}, headers=emma)
+        await h.client.post("/api/chat/d1/confirm", json={"approved": False}, headers=emma)
+        turns = (await h.client.get("/api/conversations/d1", headers=emma)).json()["turns"]
+    assert turns[1]["parts"][0]["status"] == "skipped"
+    assert turns[1]["parts"][-1] == {"kind": "text", "text": "OK, I won't apply."}
 
 
 async def test_expiring_access_token_is_renewed_before_the_call(memory, store):
@@ -339,6 +391,11 @@ def test_two_servers_share_sessions_conversations_and_settings(pg_dsn):
             events = sse(r)
             assert {"type": "text", "text": "Done, request sent."} in events, events
             assert b.mcp.calls == [("apply_leave", {"leave_type_id": 1, "start_date": "2026-12-15"})]
+            # Her conversation is listed, with its pending card resolved, on the other server.
+            listed = (await a.client.get("/api/conversations", headers=emma)).json()["conversations"]
+            assert [c["id"] for c in listed] == ["th1"]
+            history = (await a.client.get("/api/conversations/th1", headers=emma)).json()
+            assert history["pending"] is None and history["turns"][-1]["parts"][-1]["text"] == "Done, request sent."
             # Her conversation stays hers on every server.
             assert (await a.client.post("/api/chat/th1/confirm", json={"approved": True},
                                         headers=admin)).status_code == 404

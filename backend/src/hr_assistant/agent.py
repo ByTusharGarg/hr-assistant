@@ -130,7 +130,7 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
             if call["name"] in toolbox.needs_confirmation and not approved:
                 emit({"type": "tool_skipped", "id": call["id"], "name": call["name"]})
                 return {"type": "tool_result", "tool_use_id": call["id"], "is_error": True,
-                        "content": "The user declined this action, so it was not performed."}
+                        "content": DECLINED}
             emit({"type": "tool_start", "id": call["id"], "name": call["name"], "input": call["input"]})
             out = await toolbox.run(call["name"], call["input"], user=user)
             emit({"type": "tool_end", "id": call["id"], "name": call["name"], "is_error": out.is_error})
@@ -154,6 +154,52 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
     return g.compile(checkpointer=checkpointer or InMemorySaver())
 
 
+DATE_NOTE = "(Today's date: "
+DECLINED = "The user declined this action, so it was not performed."
+
+
+def transcript(messages: list[dict]) -> list[dict]:
+    """Turn the saved history (Anthropic message format) into the turns the UI shows:
+    {"role": "user", "text"} and {"role": "assistant", "parts": [text | tool]}. The tool
+    loop's messages fold into one assistant turn; thinking blocks and tool results are left
+    out, except that a result sets its tool's status."""
+    turns: list[dict] = []
+    tools: dict[str, dict] = {}
+
+    def assistant() -> dict:
+        if not turns or turns[-1]["role"] != "assistant":
+            turns.append({"role": "assistant", "parts": []})
+        return turns[-1]
+
+    for m in messages:
+        content = m.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        if m.get("role") == "assistant":
+            parts = assistant()["parts"]
+            for b in blocks:
+                if b.get("type") == "text" and b.get("text"):
+                    if parts and parts[-1]["kind"] == "text":
+                        parts[-1]["text"] += b["text"]
+                    else:
+                        parts.append({"kind": "text", "text": b["text"]})
+                elif b.get("type") == "tool_use":
+                    part = {"kind": "tool", "id": b["id"], "name": b["name"],
+                            "input": b.get("input") or {}, "status": "done"}
+                    tools[b["id"]] = part
+                    parts.append(part)
+            continue
+        results = [b for b in blocks if b.get("type") == "tool_result"]
+        for r in results:
+            if part := tools.get(r.get("tool_use_id")):
+                if r.get("is_error"):
+                    part["status"] = "skipped" if r.get("content") == DECLINED else "error"
+        if not results:
+            text = "\n".join(b.get("text", "") for b in blocks
+                             if b.get("type") == "text" and not b.get("text", "").startswith(DATE_NOTE))
+            turns.append({"role": "user", "text": text})
+    return turns
+
+
 class Agent:
     """Runs conversations by thread id and turns graph output into UI events."""
 
@@ -166,6 +212,13 @@ class Agent:
         if user is not None:
             configurable[HORILLA_USER] = user
         return {"configurable": configurable}
+
+    async def history(self, thread_id: str) -> dict:
+        """A saved conversation for the UI: its turns and any action awaiting approval."""
+        state = await self.graph.aget_state(self._config(thread_id))
+        pending = state.interrupts[0].value if state.interrupts else None
+        return {"thread_id": thread_id, "turns": transcript(state.values.get("messages", [])),
+                "pending": pending["actions"] if pending else None}
 
     async def pending_confirmation(self, thread_id: str) -> dict | None:
         state = await self.graph.aget_state(self._config(thread_id))

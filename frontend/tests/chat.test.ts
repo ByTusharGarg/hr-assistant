@@ -1,7 +1,15 @@
 // Run with `npm test` (Node's built-in test runner; Node 22.18+ runs TypeScript directly).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatReducer, describeInput, initialState, linkCitations, type ChatState, type ServerEvent } from "../src/lib/chat.ts";
+import {
+  chatReducer,
+  describeInput,
+  initialState,
+  linkCitations,
+  relativeTime,
+  type ChatState,
+  type ServerEvent,
+} from "../src/lib/chat.ts";
 import { me, parseSSE } from "../src/lib/api.ts";
 import { getToken, roleLabel, setToken, UnauthorizedError } from "../src/lib/auth.ts";
 import { pickModel, slugify } from "../src/lib/settings.ts";
@@ -153,4 +161,42 @@ test("API calls send the session token, and a 401 signs the browser out", async 
   status = 401;
   await assert.rejects(me(), UnauthorizedError);
   assert.equal(getToken(), null);
+});
+
+test("a reloaded conversation replaces the screen, pending card included, and keeps streaming into it", () => {
+  const busy = chatReducer(initialState, { type: "send", text: "old" });
+  const pending = [{ id: "t1", name: "apply_leave", input: { leave_type_id: 1 } }];
+  const loaded = chatReducer(busy, {
+    type: "load",
+    conversation: {
+      thread_id: "th9",
+      turns: [
+        { role: "user", text: "apply" },
+        { role: "assistant", parts: [{ kind: "tool", id: "t1", name: "apply_leave", status: "done" }] },
+      ],
+      pending,
+    },
+  });
+  assert.equal(loaded.threadId, "th9");
+  assert.equal(loaded.busy, false);
+  assert.deepEqual(loaded.pending, pending);
+  assert.equal(loaded.turns.length, 2);
+  const next = play(chatReducer(loaded, { type: "resolve", approved: true }), { type: "text", text: "Applied." });
+  assert.deepEqual(next.turns[1], {
+    role: "assistant",
+    parts: [
+      { kind: "tool", id: "t1", name: "apply_leave", status: "done" },
+      { kind: "text", text: "Applied." },
+    ],
+  });
+});
+
+test("relative times for the conversation list", () => {
+  const now = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const ago = (s: number) => now / 1000 - s;
+  assert.equal(relativeTime(ago(10), now), "just now");
+  assert.equal(relativeTime(ago(5 * 60), now), "5 min ago");
+  assert.equal(relativeTime(ago(3 * 3600), now), "3 h ago");
+  assert.equal(relativeTime(ago(30 * 3600), now), "yesterday");
+  assert.equal(relativeTime(ago(6 * 86400), now), "12 Nov");
 });

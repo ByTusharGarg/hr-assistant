@@ -3,11 +3,22 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useReducer, useRef, useState } from "react";
-import { chatReducer, initialState, type ServerEvent } from "@/lib/chat";
-import { API_URL, confirmActions, getSettings, logout, me, sendMessage } from "@/lib/api";
+import { chatReducer, initialState, type Conversation, type ServerEvent } from "@/lib/chat";
+import {
+  API_URL,
+  confirmActions,
+  deleteConversation,
+  getConversation,
+  getSettings,
+  listConversations,
+  logout,
+  me,
+  sendMessage,
+} from "@/lib/api";
 import { getToken, roleLabel, UnauthorizedError, type User } from "@/lib/auth";
 import { pickModel, type SettingsData } from "@/lib/settings";
 import { ConfirmCard } from "./ConfirmCard";
+import { ConversationList } from "./ConversationList";
 import { Transcript } from "./Transcript";
 
 const SUGGESTIONS = [
@@ -40,6 +51,9 @@ export function Chat() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<string | null>(null); // the session the shown conversation belongs to
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [conversations, setConversations] = useState<Conversation[] | null>(null);
+  const [showList, setShowList] = useState(false); // the list on small screens
+  const openingRef = useRef<string | null>(null); // conversation in the URL, being loaded
 
   useEffect(() => {
     stateRef.current = state;
@@ -59,12 +73,27 @@ export function Chat() {
       if (sessionRef.current) dispatch({ type: "reset" });
       sessionRef.current = token;
     }
+    // A conversation named in the URL (?c=<id>) is reopened, e.g. after a reload.
+    const fromUrl = new URLSearchParams(window.location.search).get("c");
+    if (fromUrl && !stateRef.current.threadId) openingRef.current = fromUrl;
     let live = true;
-    Promise.all([me(), getSettings()])
-      .then(([user, settings]) => {
+    Promise.all([me(), getSettings(), listConversations()])
+      .then(([user, settings, list]) => {
         if (!live) return;
         setStatus({ state: "up", settings, user });
         setModelId((current) => pickModel(settings, current ?? remembered()));
+        setConversations(list);
+        const opening = openingRef.current;
+        if (!opening) return;
+        return getConversation(opening)
+          .then((saved) => {
+            if (live && saved) dispatch({ type: "load", conversation: saved });
+          })
+          .finally(() => {
+            openingRef.current = null;
+            // not found (deleted, or someone else's): drop it from the URL
+            if (live && !stateRef.current.threadId) window.history.replaceState(null, "", window.location.pathname);
+          });
       })
       .catch((e) => {
         if (!live) return;
@@ -75,6 +104,15 @@ export function Chat() {
       live = false;
     };
   }, [router]);
+
+  // Keep the open conversation in the URL, so a reload (or a bookmark) brings it back.
+  useEffect(() => {
+    if (!state.threadId && openingRef.current) return;
+    const search = state.threadId ? `?c=${encodeURIComponent(state.threadId)}` : "";
+    if (window.location.search !== search) {
+      window.history.replaceState(null, "", search || window.location.pathname);
+    }
+  }, [state.threadId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -112,9 +150,54 @@ export function Chat() {
     }
   }
 
+  async function refreshList() {
+    try {
+      setConversations(await listConversations());
+    } catch {
+      // keep the current list; the next action will report a real problem
+    }
+  }
+
+  async function openConversation(id: string) {
+    setShowList(false);
+    if (stateRef.current.busy) return;
+    try {
+      const saved = await getConversation(id);
+      if (saved) dispatch({ type: "load", conversation: saved });
+      else {
+        dispatch({ type: "reset" });
+        setConversations((list) => list?.filter((c) => c.id !== id) ?? list);
+      }
+    } catch (e) {
+      if (e instanceof UnauthorizedError) router.replace("/login");
+    } finally {
+      openingRef.current = null;
+    }
+  }
+
+  async function removeConversation(id: string) {
+    const title = conversations?.find((c) => c.id === id)?.title ?? "this conversation";
+    if (!window.confirm(`Delete "${title}"? This can't be undone.`)) return;
+    try {
+      await deleteConversation(id);
+    } catch (e) {
+      if (e instanceof UnauthorizedError) router.replace("/login");
+      return;
+    }
+    if (stateRef.current.threadId === id) dispatch({ type: "reset" });
+    setConversations((list) => list?.filter((c) => c.id !== id) ?? list);
+  }
+
+  function newChat() {
+    setShowList(false);
+    dispatch({ type: "reset" });
+    inputRef.current?.focus();
+  }
+
   async function signOut() {
     await logout();
     dispatch({ type: "reset" });
+    setConversations(null);
     sessionRef.current = null;
     setStatus({ state: "checking" });
     router.replace("/login");
@@ -133,6 +216,7 @@ export function Chat() {
     }
     dispatch({ type: "send", text: message });
     await consume(sendMessage(message, stateRef.current.threadId ?? threadId, modelRef.current));
+    void refreshList();
     inputRef.current?.focus();
   }
 
@@ -141,6 +225,7 @@ export function Chat() {
     if (!threadId) return;
     dispatch({ type: "resolve", approved });
     await consume(confirmActions(threadId, approved));
+    void refreshList();
     inputRef.current?.focus();
   }
 
@@ -153,7 +238,17 @@ export function Chat() {
   return (
     <div className="flex h-dvh flex-col">
       <header className="flex items-center justify-between gap-3 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-        <div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setShowList((v) => !v)}
+            aria-expanded={showList}
+            aria-controls="conversations"
+            className="rounded-lg px-2 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 md:hidden dark:ring-zinc-700 dark:hover:bg-zinc-900"
+          >
+            Chats
+          </button>
+          <div>
           <h1 className="text-base font-semibold">HR Assistant</h1>
           <p className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
             <span
@@ -166,6 +261,7 @@ export function Chat() {
             {status.state === "down" && "Backend offline"}
             {status.state === "checking" && "Connecting…"}
           </p>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           {user && (
@@ -184,7 +280,7 @@ export function Chat() {
           )}
           <button
             type="button"
-            onClick={() => dispatch({ type: "reset" })}
+            onClick={newChat}
             disabled={state.busy || empty}
             className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
           >
@@ -203,6 +299,24 @@ export function Chat() {
         </div>
       </header>
 
+      <div className="relative flex min-h-0 flex-1">
+      <aside
+        id="conversations"
+        className={`${
+          showList ? "absolute inset-y-0 left-0 z-10 flex shadow-lg" : "hidden"
+        } w-64 shrink-0 flex-col gap-2 overflow-y-auto border-r border-zinc-200 bg-white p-2 md:static md:flex md:shadow-none dark:border-zinc-800 dark:bg-zinc-950`}
+      >
+        <h2 className="px-3 pt-1 text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+          Conversations
+        </h2>
+        <ConversationList
+          conversations={conversations}
+          activeId={state.threadId}
+          disabled={state.busy}
+          onOpen={openConversation}
+          onDelete={removeConversation}
+        />
+      </aside>
       <main className="flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
           {noUsableModel && (
@@ -250,6 +364,7 @@ export function Chat() {
           <div ref={bottomRef} />
         </div>
       </main>
+      </div>
 
       <footer className="border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <form

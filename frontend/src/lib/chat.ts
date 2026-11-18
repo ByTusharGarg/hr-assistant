@@ -30,7 +30,13 @@ export type ChatState = {
   busy: boolean;
 };
 
+/** A saved conversation, as the sidebar lists it. */
+export type Conversation = { id: string; title: string; updated_at: number };
+/** A saved conversation reloaded from the server. */
+export type SavedConversation = { thread_id: string; turns: Turn[]; pending: Action[] | null };
+
 export type ChatAction =
+  | { type: "load"; conversation: SavedConversation }
   | { type: "send"; text: string }
   | { type: "resolve"; approved: boolean }
   | { type: "event"; event: ServerEvent }
@@ -96,6 +102,13 @@ export function reduceEvent(state: ChatState, e: ServerEvent): ChatState {
 
 export function chatReducer(state: ChatState, a: ChatAction): ChatState {
   switch (a.type) {
+    case "load":
+      return {
+        threadId: a.conversation.thread_id,
+        turns: a.conversation.turns,
+        pending: a.conversation.pending,
+        busy: false,
+      };
     case "send":
       // A new message while an action is pending declines it on the server; the
       // tool_skipped event that follows marks it in the transcript.
@@ -109,6 +122,16 @@ export function chatReducer(state: ChatState, a: ChatAction): ChatState {
     case "reset":
       return initialState;
   }
+}
+
+/** "just now", "5 min ago", "3 h ago", "yesterday", "12 Nov": when a conversation was last active. */
+export function relativeTime(unixSeconds: number, now: number = Date.now()): string {
+  const s = Math.max(0, now / 1000 - unixSeconds);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 2 * 86400) return "yesterday";
+  return new Date(unixSeconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
 // ---- presentation helpers --------------------------------------------------------
