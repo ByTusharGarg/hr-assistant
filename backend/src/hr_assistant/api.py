@@ -8,6 +8,7 @@ POST /api/chat/{thread_id}/confirm  {"approved": true|false}
 GET  /api/conversations             the signed-in user's conversations, newest first
 GET  /api/conversations/{id}        one conversation's turns and any pending approval
 DELETE /api/conversations/{id}
+GET  /api/handbook/{section_id}      a cited handbook section: {"id", "section", "text"}
 GET  /api/settings                  providers (without secrets) and models
 PUT  /api/settings                  save providers, keys and models (admins only)
 GET  /api/health                    (no sign-in needed)
@@ -210,6 +211,13 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
     async def own_thread(thread_id: str, session: Session) -> None:
         if await storage.thread_owner(thread_id) != session.user.username:
             raise HTTPException(404, "Conversation not found.")
+
+    @app.get("/api/handbook/{section_id}")
+    async def handbook_section(section_id: str, _: Session = Depends(current)):
+        chunk = state["agent"].toolbox.retriever.get(section_id)
+        if chunk is None:
+            raise HTTPException(404, "No such handbook section.")
+        return {"id": chunk.id, "section": chunk.section, "text": chunk.text}
 
     @app.get("/api/conversations")
     async def conversations(session: Session = Depends(current)):

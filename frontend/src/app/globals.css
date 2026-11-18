@@ -1,72 +1,172 @@
 @import "tailwindcss";
 
+/* Paperwork palette: carbon-copy blue ink on cool paper, a rubber-stamp green for done,
+   marigold for "waiting for you", a red pen for declined. */
 :root {
-  --background: #ffffff;
-  --foreground: #18181b;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --paper: #f7f8fa;
+  --sheet: #ffffff;
+  --ink: #1c2340;
+  --ink-soft: #5a6280;
+  --rule: #dce1ec;
+  --carbon: #3049d8;
+  --carbon-deep: #2234a8;
+  --carbon-wash: #eaedfc;
+  --stamp: #1f7a4d;
+  --marigold: #b97a00;
+  --marigold-wash: #fff4d6;
+  --redpen: #b4372f;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #09090b;
-    --foreground: #f4f4f5;
+    --paper: #0f1424;
+    --sheet: #171d33;
+    --ink: #e6e9f2;
+    --ink-soft: #9aa3c0;
+    --rule: #2a3352;
+    --carbon: #8195ff;
+    --carbon-deep: #a7b4ff;
+    --carbon-wash: #1d2650;
+    --stamp: #4cc38a;
+    --marigold: #f0b93a;
+    --marigold-wash: #2e2610;
+    --redpen: #ff7b70;
   }
 }
 
+@theme inline {
+  --color-paper: var(--paper);
+  --color-sheet: var(--sheet);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-rule: var(--rule);
+  --color-carbon: var(--carbon);
+  --color-carbon-deep: var(--carbon-deep);
+  --color-carbon-wash: var(--carbon-wash);
+  --color-stamp: var(--stamp);
+  --color-marigold: var(--marigold);
+  --color-marigold-wash: var(--marigold-wash);
+  --color-redpen: var(--redpen);
+  --font-sans: var(--font-atkinson);
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-sans), system-ui, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-atkinson), system-ui, sans-serif;
+  font-size: 1rem;
+}
+
+:focus-visible {
+  outline: 2px solid var(--carbon);
+  outline-offset: 2px;
+}
+
+/* A leave slip: a sheet with a perforated top edge. */
+.slip {
+  position: relative;
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 4px 4px 10px 10px;
+  box-shadow: 0 1px 0 var(--rule), 0 8px 24px -16px rgb(28 35 64 / 0.35);
+}
+.slip::before {
+  content: "";
+  position: absolute;
+  inset: -1px 10px auto 10px;
+  height: 0;
+  border-top: 2px dashed var(--rule);
+}
+.slip-pending {
+  border-color: color-mix(in oklab, var(--marigold) 45%, var(--rule));
+  background: linear-gradient(var(--marigold-wash), var(--sheet) 3.5rem);
+}
+
+/* Filled-in form values read like carbon-copy ink. */
+.filled {
+  color: var(--carbon-deep);
+  border-bottom: 1px dotted var(--rule);
+}
+
+/* The rubber stamp, pressed once when a decision lands. */
+.stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.7rem;
+  border: 2.5px solid currentColor;
+  border-radius: 6px;
+  font-weight: 800;
+  font-size: 0.95rem;
+  letter-spacing: 0.02em;
+  transform: rotate(-6deg);
+  mix-blend-mode: multiply;
+  animation: stamp-press 260ms cubic-bezier(0.2, 0.9, 0.3, 1.4) both;
+}
+@media (prefers-color-scheme: dark) {
+  .stamp {
+    mix-blend-mode: normal;
+  }
+}
+@keyframes stamp-press {
+  from {
+    transform: rotate(-6deg) scale(1.6);
+    opacity: 0;
+  }
+  to {
+    transform: rotate(-6deg) scale(1);
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stamp {
+    animation: none;
+  }
 }
 
 /* Assistant markdown */
 .md {
-  line-height: 1.65;
+  line-height: 1.6;
+  max-width: 68ch;
 }
 .md > * + * {
-  margin-top: 0.75em;
+  margin-top: 0.7em;
 }
 .md ul {
   list-style: disc;
-  padding-left: 1.4em;
+  padding-left: 1.3em;
 }
 .md ol {
   list-style: decimal;
-  padding-left: 1.4em;
+  padding-left: 1.3em;
 }
 .md li + li {
   margin-top: 0.25em;
 }
 .md strong {
-  font-weight: 600;
+  font-weight: 700;
 }
 .md a {
-  color: var(--color-sky-600);
+  color: var(--carbon);
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .md code {
-  font-family: var(--font-mono), monospace;
-  font-size: 0.875em;
-  background: color-mix(in oklab, var(--foreground) 8%, transparent);
+  font-size: 0.9em;
+  background: var(--carbon-wash);
   border-radius: 0.25rem;
-  padding: 0.1em 0.3em;
+  padding: 0.05em 0.3em;
 }
 .md table {
   border-collapse: collapse;
-  font-size: 0.875rem;
+  font-size: 0.925rem;
 }
 .md th,
 .md td {
-  border: 1px solid color-mix(in oklab, var(--foreground) 15%, transparent);
-  padding: 0.35em 0.7em;
+  border-bottom: 1px solid var(--rule);
+  padding: 0.35em 0.9em 0.35em 0;
   text-align: left;
 }
 .md th {
-  font-weight: 600;
+  font-weight: 700;
 }

@@ -153,6 +153,7 @@ async def test_wrong_password_is_401(memory, store):
     ("post", "/api/chat", {"message": "hi"}),
     ("post", "/api/chat/t1/confirm", {"approved": True}),
     ("get", "/api/conversations", None),
+    ("get", "/api/handbook/leave-carry-forward", None),
     ("get", "/api/conversations/t1", None),
     ("delete", "/api/conversations/t1", None),
 ])
@@ -234,6 +235,7 @@ async def test_conversations_are_listed_and_reloaded_for_their_owner_only(memory
         a2 = (await h.client.get("/api/conversations/a2", headers=emma)).json()
         assert a2["pending"] == [{"id": "t1", "name": "apply_leave",
                                   "input": {"leave_type_id": 1, "start_date": "2026-12-15"}}]
+        assert a2["turns"][1]["parts"][0]["status"] == "pending"
 
         # Nobody else sees them.
         assert (await h.client.get("/api/conversations", headers=admin)).json() == {"conversations": []}
@@ -245,6 +247,17 @@ async def test_conversations_are_listed_and_reloaded_for_their_owner_only(memory
         listed = (await h.client.get("/api/conversations", headers=emma)).json()["conversations"]
         assert [c["id"] for c in listed] == ["a2"]
         assert (await h.client.get("/api/conversations/a1", headers=emma)).status_code == 404
+
+
+async def test_cited_handbook_sections_can_be_opened(memory, store):
+    async with Harness(memory, store) as h:
+        emma = await h.sign_in("emma.lee")
+        r = await h.client.get("/api/handbook/leave-carry-forward", headers=emma)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["id"] == "leave-carry-forward" and body["section"] == "Leave > Carry forward"
+        assert "carried forward" in body["text"].lower()
+        assert (await h.client.get("/api/handbook/no-such-section", headers=emma)).status_code == 404
 
 
 async def test_reloaded_conversation_marks_declined_actions(memory, store):

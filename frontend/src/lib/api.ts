@@ -1,31 +1,11 @@
 import { clearToken, getToken, UnauthorizedError, type User } from "./auth.ts";
 import type { Conversation, SavedConversation, ServerEvent } from "./chat";
+import { parseSSE } from "./sse.ts";
+
+export { parseSSE };
 import type { SettingsData, SettingsUpdate } from "./settings";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8100").replace(/\/$/, "");
-
-/** Parse a Server-Sent Events body (`data: <json>` blocks separated by blank lines). */
-export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<ServerEvent> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done }).replaceAll("\r\n", "\n");
-    let end;
-    while ((end = buffer.indexOf("\n\n")) !== -1) {
-      const block = buffer.slice(0, end);
-      buffer = buffer.slice(end + 2);
-      const data = block
-        .split("\n")
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trimStart())
-        .join("\n");
-      if (data) yield JSON.parse(data) as ServerEvent;
-    }
-    if (done) return;
-  }
-}
 
 /** fetch with the session token; a 401 signs the browser out and throws UnauthorizedError. */
 async function call(path: string, init: RequestInit = {}): Promise<Response> {
@@ -78,6 +58,16 @@ export async function getConversation(id: string): Promise<SavedConversation | n
   const res = await call(`/api/conversations/${encodeURIComponent(id)}`);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(await detail(res, "Could not load the conversation"));
+  return res.json();
+}
+
+export type HandbookSection = { id: string; section: string; text: string };
+
+/** A handbook section a reply cited, or null when there's no such section. */
+export async function getHandbookSection(id: string): Promise<HandbookSection | null> {
+  const res = await call(`/api/handbook/${encodeURIComponent(id)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(await detail(res, "Could not load the handbook section"));
   return res.json();
 }
 

@@ -17,6 +17,7 @@ The conversation history is append-only and keeps Claude's full content blocks
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import operator
 import uuid
@@ -115,8 +116,15 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
         return "run_tools"
 
     def confirm(state: AgentState) -> dict:
-        actions = [{"id": c["id"], "name": c["name"], "input": c["input"]}
-                   for c in _tool_calls(state) if c["name"] in toolbox.needs_confirmation]
+        labels = Labels()
+        labels.learn_messages(state["messages"])
+        actions = []
+        for c in _tool_calls(state):
+            if c["name"] in toolbox.needs_confirmation:
+                action = {"id": c["id"], "name": c["name"], "input": c["input"]}
+                if found := labels.for_input(c["input"]):
+                    action["labels"] = found
+                actions.append(action)
         answer = interrupt({"type": "confirm", "actions": actions})
         approved = bool(answer.get("approved")) if isinstance(answer, dict) else bool(answer)
         return {"decision": {"approved": approved}}
@@ -154,6 +162,60 @@ def build_graph(model: ModelFn, toolbox: ToolBox, settings: Settings, checkpoint
     return g.compile(checkpointer=checkpointer or InMemorySaver())
 
 
+class Labels:
+    """Readable names for the ids in a proposed change, taken from what the tools already
+    returned in this conversation: leave_type_id 2 -> "Casual Leave", leave_request_id 117
+    -> "Emma Lee: Compensatory Leave Type, 2026-11-28 to 2026-11-29". The slip shows these,
+    so the user approves what they can read rather than an id."""
+
+    def __init__(self) -> None:
+        self.leave_types: dict[Any, str] = {}
+        self.requests: dict[Any, str] = {}
+
+    def learn(self, result_text: Any) -> None:
+        if not isinstance(result_text, str) or not result_text.lstrip().startswith(("{", "[")):
+            return
+        try:
+            self._walk(json.loads(result_text))
+        except ValueError:
+            pass
+
+    def _walk(self, node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                self._walk(item)
+        elif isinstance(node, dict):
+            lt = node.get("leave_type_id")
+            if isinstance(lt, dict) and "id" in lt and lt.get("name"):
+                self.leave_types[lt["id"]] = lt["name"]
+            if "id" in node and isinstance(node.get("name"), str) and set(node) <= {"id", "name", "icon"}:
+                self.leave_types[node["id"]] = node["name"]  # an item of list_leave_types
+            emp = node.get("employee_id")
+            if "id" in node and isinstance(emp, dict) and emp.get("full_name") and node.get("start_date"):
+                kind = lt.get("name") if isinstance(lt, dict) else "Leave"
+                dates = node["start_date"] if node.get("end_date") in (None, node["start_date"])                     else f"{node['start_date']} to {node['end_date']}"
+                self.requests[node["id"]] = f"{emp['full_name']}: {kind}, {dates}"
+            for value in node.values():
+                if isinstance(value, (list, dict)):
+                    self._walk(value)
+
+    def learn_messages(self, messages: list[dict]) -> None:
+        for m in messages:
+            content = m.get("content")
+            if m.get("role") == "user" and isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "tool_result" and not b.get("is_error"):
+                        self.learn(b.get("content"))
+
+    def for_input(self, tool_input: dict) -> dict[str, str]:
+        out = {}
+        if (v := tool_input.get("leave_type_id")) in self.leave_types:
+            out["leave_type_id"] = self.leave_types[v]
+        if (v := tool_input.get("leave_request_id")) in self.requests:
+            out["leave_request_id"] = self.requests[v]
+        return out
+
+
 DATE_NOTE = "(Today's date: "
 DECLINED = "The user declined this action, so it was not performed."
 
@@ -162,9 +224,11 @@ def transcript(messages: list[dict]) -> list[dict]:
     """Turn the saved history (Anthropic message format) into the turns the UI shows:
     {"role": "user", "text"} and {"role": "assistant", "parts": [text | tool]}. The tool
     loop's messages fold into one assistant turn; thinking blocks and tool results are left
-    out, except that a result sets its tool's status."""
+    out, except that a result sets its tool's status; a tool with no result yet is "pending"
+    (awaiting approval)."""
     turns: list[dict] = []
     tools: dict[str, dict] = {}
+    labels = Labels()
 
     def assistant() -> dict:
         if not turns or turns[-1]["role"] != "assistant":
@@ -184,15 +248,20 @@ def transcript(messages: list[dict]) -> list[dict]:
                         parts.append({"kind": "text", "text": b["text"]})
                 elif b.get("type") == "tool_use":
                     part = {"kind": "tool", "id": b["id"], "name": b["name"],
-                            "input": b.get("input") or {}, "status": "done"}
+                            "input": b.get("input") or {}, "status": "pending"}
+                    if found := labels.for_input(part["input"]):
+                        part["labels"] = found
                     tools[b["id"]] = part
                     parts.append(part)
             continue
         results = [b for b in blocks if b.get("type") == "tool_result"]
+        labels.learn_messages([m])
         for r in results:
             if part := tools.get(r.get("tool_use_id")):
                 if r.get("is_error"):
                     part["status"] = "skipped" if r.get("content") == DECLINED else "error"
+                else:
+                    part["status"] = "done"
         if not results:
             text = "\n".join(b.get("text", "") for b in blocks
                              if b.get("type") == "text" and not b.get("text", "").startswith(DATE_NOTE))

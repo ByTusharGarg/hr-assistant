@@ -1,4 +1,5 @@
-import { relativeTime, type Conversation } from "@/lib/chat";
+import type { Conversation } from "@/lib/chat";
+import { groupByDay } from "@/lib/quick";
 
 type Props = {
   conversations: Conversation[] | null; // null while loading
@@ -8,45 +9,49 @@ type Props = {
   onDelete: (id: string) => void;
 };
 
-/** The signed-in user's saved conversations, newest first. */
+/** The signed-in user's saved conversations, under Today / Yesterday / This week / Earlier. */
 export function ConversationList({ conversations, activeId, disabled, onOpen, onDelete }: Props) {
-  if (conversations === null) {
-    return <p className="px-3 py-2 text-xs text-zinc-400">Loading…</p>;
-  }
+  if (conversations === null) return <p className="px-3 py-2 text-sm text-ink-soft">Loading conversations…</p>;
   if (conversations.length === 0) {
-    return <p className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">No conversations yet.</p>;
+    return <p className="px-3 py-2 text-sm text-ink-soft">Your conversations will appear here.</p>;
   }
   return (
-    <ul className="flex flex-col gap-0.5" aria-label="Conversations">
-      {conversations.map((c) => {
-        const active = c.id === activeId;
-        return (
-          <li key={c.id} className="group relative">
-            <button
-              type="button"
-              onClick={() => onOpen(c.id)}
-              disabled={disabled}
-              aria-current={active ? "true" : undefined}
-              className={`w-full rounded-lg py-2 pl-3 pr-8 text-left disabled:opacity-60 ${
-                active ? "bg-zinc-200 dark:bg-zinc-800" : "hover:bg-zinc-100 dark:hover:bg-zinc-900"
-              }`}
-            >
-              <span className="block truncate text-sm">{c.title}</span>
-              <span className="block text-xs text-zinc-500 dark:text-zinc-400">{relativeTime(c.updated_at)}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onDelete(c.id)}
-              disabled={disabled}
-              aria-label={`Delete conversation: ${c.title}`}
-              title="Delete"
-              className="absolute right-1.5 top-2 rounded-md px-1.5 py-0.5 text-sm text-zinc-400 opacity-0 hover:bg-zinc-200 hover:text-red-600 focus:opacity-100 group-hover:opacity-100 disabled:hidden dark:hover:bg-zinc-800"
-            >
-              ✕
-            </button>
-          </li>
-        );
-      })}
-    </ul>
+    <div className="flex flex-col gap-4">
+      {groupByDay(conversations).map((group) => (
+        <section key={group.label} aria-label={group.label}>
+          <h3 className="px-3 pb-1 text-sm font-bold text-ink-soft">{group.label}</h3>
+          <ul className="flex flex-col" aria-label={`Conversations, ${group.label}`}>
+            {group.items.map((c) => {
+              const active = c.id === activeId;
+              return (
+                <li key={c.id} className="group relative">
+                  <button
+                    type="button"
+                    onClick={() => onOpen(c.id)}
+                    disabled={disabled}
+                    aria-current={active ? "true" : undefined}
+                    className={`w-full rounded-md py-1.5 pl-3 pr-8 text-left text-[0.95rem] disabled:opacity-60 ${
+                      active ? "bg-carbon-wash font-bold text-carbon-deep" : "hover:bg-sheet"
+                    }`}
+                  >
+                    <span className="block truncate">{c.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDelete(c.id)}
+                    disabled={disabled}
+                    aria-label={`Delete conversation: ${c.title}`}
+                    title="Delete"
+                    className="absolute right-1 top-1 rounded px-1.5 py-0.5 text-sm text-ink-soft opacity-0 hover:text-redpen focus:opacity-100 group-hover:opacity-100 disabled:hidden"
+                  >
+                    ✕
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </div>
   );
 }

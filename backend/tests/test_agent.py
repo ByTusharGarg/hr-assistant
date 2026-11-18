@@ -48,9 +48,10 @@ class FakeModel:
 
 
 class FakeMCP:
-    def __init__(self):
+    def __init__(self, responses=None):
         self.calls = []
         self.metas = []
+        self.responses = responses or {}  # tool name -> result text
 
     async def list_tools(self):
         def tool(name, read_only):
@@ -61,7 +62,8 @@ class FakeMCP:
     async def call_tool(self, name, arguments=None, meta=None):
         self.calls.append((name, arguments))
         self.metas.append(meta)
-        return SimpleNamespace(content=[SimpleNamespace(text=f'{{"tool": "{name}", "ok": true}}')], is_error=False)
+        text = self.responses.get(name, f'{{"tool": "{name}", "ok": true}}')
+        return SimpleNamespace(content=[SimpleNamespace(text=text)], is_error=False)
 
 
 @pytest.fixture
@@ -205,3 +207,28 @@ async def test_model_id_is_used_per_message_and_for_the_confirmed_continuation(r
     await collect(agent.chat("th7", "apply", model_id="gpt"))
     await collect(agent.confirm("th7", approved=True))
     assert model.model_ids == ["claude-opus-5-5", "gpt", "gpt"]
+
+
+async def test_slips_name_what_the_ids_refer_to(retriever):
+    from hr_assistant.agent import Labels
+
+    balance = json.dumps({"count": 1, "results": [
+        {"id": 46, "leave_type_id": {"id": 2, "name": "Casual Leave", "icon": None}, "available_days": 1.0}]})
+    model = FakeModel([tool_use("b1", "get_my_leave_balance", {})],
+                      [tool_use("a1", "apply_leave", {"leave_type_id": 2, "start_date": "2026-12-15"})])
+    mcp = FakeMCP({"get_my_leave_balance": balance})
+    agent = Agent(model, await ToolBox(mcp, retriever).load(), Settings())
+    events = await collect(agent.chat("t1", "apply casual leave on 15 Dec"))
+    confirm = next(e for e in events if e["type"] == "confirm")
+    assert confirm["actions"][0]["labels"] == {"leave_type_id": "Casual Leave"}
+    # ...and the reloaded conversation shows the same name on its slip.
+    slip = (await agent.history("t1"))["turns"][1]["parts"][-1]
+    assert slip["status"] == "pending" and slip["labels"] == {"leave_type_id": "Casual Leave"}
+
+    labels = Labels()
+    labels.learn(json.dumps({"results": [{"id": 117, "employee_id": {"id": 8, "full_name": "Emma Lee"},
+                                          "leave_type_id": {"id": 1, "name": "Sick Leave"},
+                                          "start_date": "2026-11-28", "end_date": "2026-11-29"}]}))
+    labels.learn("not json")
+    assert labels.for_input({"leave_request_id": 117}) == {"leave_request_id": "Emma Lee: Sick Leave, 2026-11-28 to 2026-11-29"}
+    assert labels.for_input({"leave_request_id": 5}) == {}

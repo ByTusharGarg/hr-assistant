@@ -1,7 +1,8 @@
 // Chat state and the reducer that turns the backend's SSE events into it.
 // Pure functions only, so they run in the browser and under `node --test`.
 
-export type Action = { id: string; name: string; input: Record<string, unknown> };
+// labels: readable names for ids in the input, e.g. {"leave_type_id": "Casual Leave"}
+export type Action = { id: string; name: string; input: Record<string, unknown>; labels?: Record<string, string> };
 
 export type ServerEvent =
   | { type: "thread"; thread_id: string }
@@ -15,10 +16,11 @@ export type ServerEvent =
   | { type: "error"; message: string }
   | { type: "done" };
 
-export type ToolStatus = "running" | "done" | "error" | "skipped";
+// "pending": a change waiting for Approve / Decline
+export type ToolStatus = "pending" | "running" | "done" | "error" | "skipped";
 export type Part =
   | { kind: "text"; text: string }
-  | { kind: "tool"; id: string; name: string; input?: Record<string, unknown>; status: ToolStatus };
+  | { kind: "tool"; id: string; name: string; input?: Record<string, unknown>; labels?: Record<string, string>; status: ToolStatus };
 
 export type AssistantTurn = { role: "assistant"; parts: Part[]; error?: string; model?: string };
 export type Turn = { role: "user"; text: string } | AssistantTurn;
@@ -85,14 +87,35 @@ export function reduceEvent(state: ChatState, e: ServerEvent): ChatState {
     case "tool_start":
       return update((t) => ({
         ...t,
-        parts: [...t.parts, { kind: "tool", id: e.id, name: e.name, input: e.input, status: "running" }],
+        parts: t.parts.some((p) => p.kind === "tool" && p.id === e.id)
+          ? t.parts.map((p) => (p.kind === "tool" && p.id === e.id ? { ...p, input: e.input, status: "running" } : p))
+          : [...t.parts, { kind: "tool", id: e.id, name: e.name, input: e.input, status: "running" }],
       }));
     case "tool_end":
       return update((t) => ({ ...t, parts: setToolStatus(t.parts, e.id, e.name, e.is_error ? "error" : "done") }));
     case "tool_skipped":
       return update((t) => ({ ...t, parts: setToolStatus(t.parts, e.id, e.name, "skipped") }));
     case "confirm":
-      return { ...state, pending: e.actions };
+      // Each proposed change goes into the transcript as a pending slip.
+      return {
+        ...update((t) => ({
+          ...t,
+          parts: [
+            ...t.parts,
+            ...e.actions
+              .filter((a) => !t.parts.some((p) => p.kind === "tool" && p.id === a.id))
+              .map((a): Part => ({
+                kind: "tool",
+                id: a.id,
+                name: a.name,
+                input: a.input,
+                ...(a.labels ? { labels: a.labels } : {}),
+                status: "pending",
+              })),
+          ],
+        })),
+        pending: e.actions,
+      };
     case "error":
       return update((t) => ({ ...t, error: e.message }));
     case "done":
@@ -113,8 +136,17 @@ export function chatReducer(state: ChatState, a: ChatAction): ChatState {
       // A new message while an action is pending declines it on the server; the
       // tool_skipped event that follows marks it in the transcript.
       return { ...state, busy: true, pending: null, turns: [...state.turns, { role: "user", text: a.text }] };
-    case "resolve":
-      return { ...state, busy: true, pending: null };
+    case "resolve": {
+      // The slips leave "pending": a decline is marked right away, an approval runs.
+      const ids = new Set((state.pending ?? []).map((a) => a.id));
+      const status: ToolStatus = a.approved ? "running" : "skipped";
+      const turns = state.turns.map((t) =>
+        t.role === "assistant"
+          ? { ...t, parts: t.parts.map((p) => (p.kind === "tool" && ids.has(p.id) ? { ...p, status } : p)) }
+          : t,
+      );
+      return { ...state, turns, busy: true, pending: null };
+    }
     case "event":
       return reduceEvent(state, a.event);
     case "failed":
@@ -169,13 +201,21 @@ const FIELD_LABELS: Record<string, string> = {
   reason: "Reason",
 };
 
-/** Turn a tool input into label/value rows for the confirmation card. */
-export function describeInput(input: Record<string, unknown>): { label: string; value: string }[] {
+const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/** Turn a tool input into label/value rows for a slip. `names` gives readable values for
+ * ids ("Casual Leave" rather than #2) where the server knows them. */
+export function describeInput(
+  input: Record<string, unknown>,
+  names: Record<string, string> = {},
+): { label: string; value: string }[] {
   return Object.entries(input)
     .filter(([, v]) => v !== null && v !== undefined && v !== "")
     .map(([k, v]) => ({
-      label: FIELD_LABELS[k] ?? k.replaceAll("_", " "),
-      value: k.endsWith("_id") ? `#${v}` : typeof v === "string" ? v.replaceAll("_", " ") : JSON.stringify(v),
+      label: FIELD_LABELS[k] ?? capitalise(k.replaceAll("_", " ")),
+      value:
+        names[k] ??
+        (k.endsWith("_id") ? `#${v}` : typeof v === "string" ? capitalise(v.replaceAll("_", " ")) : JSON.stringify(v)),
     }));
 }
 

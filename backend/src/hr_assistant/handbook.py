@@ -74,6 +74,7 @@ def chunk_markdown(markdown: str) -> list[Chunk]:
 
 class Retriever(Protocol):
     def search(self, query: str, k: int = 3) -> list[Chunk]: ...
+    def get(self, chunk_id: str) -> Chunk | None: ...
 
 
 class KeywordRetriever:
@@ -85,6 +86,10 @@ class KeywordRetriever:
         df = Counter(t for d in self.docs for t in d)
         n = len(chunks)
         self.idf = {t: math.log(1 + n / f) for t, f in df.items()}
+
+    def get(self, chunk_id: str) -> Chunk | None:
+        """The section a citation like [leave-carry-forward] points to."""
+        return next((c for c in self.chunks if c.id == chunk_id), None)
 
     @classmethod
     def from_file(cls, path: Path) -> "KeywordRetriever":

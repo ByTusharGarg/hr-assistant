@@ -57,7 +57,11 @@ export function slugify(text: string): string {
   );
 }
 
-/** The model to preselect: the user's last pick if it still exists, else the default. */
+/** The model to preselect: the user's last pick if it still exists and has a key, else the
+ * default if it has one, else the first model that does (so Send works straight away). */
 export function pickModel(settings: SettingsData, remembered: string | null): string {
-  return settings.models.some((m) => m.id === remembered) ? (remembered as string) : settings.default_model;
+  const usable = (id: string | null) => settings.models.some((m) => m.id === id && m.available);
+  if (usable(remembered)) return remembered as string;
+  if (usable(settings.default_model)) return settings.default_model;
+  return settings.models.find((m) => m.available)?.id ?? settings.default_model;
 }

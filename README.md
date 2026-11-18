@@ -3,19 +3,33 @@
 A chat assistant for employees and managers. It answers HR policy questions from the company handbook, with citations, and carries out HR actions in [Horilla](https://github.com/horilla-opensource/horilla) (an open-source HRMS) through [horilla-mcp](https://github.com/ByTusharGarg/horilla-mcp): checking leave balances, applying for leave, approving or rejecting team requests, and clocking in and out.
 
 > "Can I carry forward my casual leave?" → answered from the handbook, citing `[leave-carry-forward]`.
-> "Then apply for a half day on 15 Dec." → the agent finds the leave type and prepares `apply_leave`, the UI asks **Approve / Decline**, and only then does the request reach Horilla.
+> "Then apply for a half day on 15 Dec." → the agent finds the leave type and comes back with a **leave slip** to approve; only then does the request reach Horilla, and the slip gets a "Sent" stamp.
 
 Pick the model for each message: Claude through the Anthropic SDK, or OpenAI, Gemini, Groq, Mistral, DeepSeek, OpenRouter, xAI and local Ollama models through [aisuite](https://github.com/andrewyng/aisuite). Providers, API keys and the list of models are managed on the app's Settings page.
 
 People sign in with their Horilla account, and the assistant acts with that person's Horilla permissions: an employee sees their own leave, a manager can approve their team's requests, an admin can do everything and manage the app's Settings.
 
-**Status:** the backend (login with per-user sessions, agent, MCP tools, handbook search, approval step, streaming API, per-message model routing) and the Next.js UI (sign-in, chat, Settings) are done, with offline tests for both. Evals and deployment are next; see [Roadmap](#roadmap).
+There's a web app (Next.js) and a mobile app (React Native with Expo) with the same features and look; both talk to the same API and share their chat logic.
+
+**Status:** the backend (login with per-user sessions, agent, MCP tools, handbook search, approval step, streaming API, per-message model routing, horizontal scaling), the web app and the mobile app are done, with offline tests. Evals and deployment are next; see [Roadmap](#roadmap).
+
+## The interface
+
+The design borrows from the paperwork it replaces: leave slips, carbon copies and rubber stamps, in carbon-copy blue on cool paper, set in Atkinson Hyperlegible Next (a typeface made for legibility, since everyone in a company uses this). Light and dark themes follow the system.
+
+- **"I want to…"** The home screen greets you by name and lists what people come here to do, for your role: apply for leave, see your balance, check your requests, ask about a policy, clock in, and for managers and HR, review the team's requests. One tap starts it.
+- **A leave form instead of a prompt.** "Apply for leave" opens a short form (type, dates, full or half days, reason). It writes the request for you; the assistant checks your balance and the policy and comes back with the slip to approve.
+- **Every change is a slip.** Applying, approving, rejecting and clocking in or out appear in the conversation as a leave slip with readable values ("Casual Leave", "Emma Lee: Sick Leave, 28 Nov 2026 to 29 Nov 2026", not ids), the button says what happens ("Send application", "Reject request"), and nothing is sent until you press it. Once decided, the slip is stamped Sent, Approved, Rejected, Cancelled or Failed and stays in the conversation as the record.
+- **You see what it checked.** Look-ups show as a short checklist that fills in while the agent works ("Checking your leave balance…" then "✓ Checked your leave balance").
+- **Citations open the handbook.** A `§ Carry forward` mark in an answer opens the exact handbook section it quotes.
+- **Conversations stay.** They're listed by day (Today, Yesterday, This week, Earlier), reopen with their slips and stamps, and survive a reload or a sign-in on another device.
 
 ## Architecture
 
 ```
-Next.js UI: sign-in, chat (model picker per message, streaming, tool activity, citations,
-             Approve / Decline card) and Settings (admins: providers, keys, models)
+Next.js web app ─────────┐   both: sign-in, quick actions, leave form, streaming chat with
+React Native (Expo) app ─┤   slips to approve, citations, conversations; web also has
+                         │   Settings (admins: providers, keys, models)
     │  Bearer session token on every request; SSE for chat
     ▼
 FastAPI (any number of copies) ── /api/auth/login ──► Horilla (checks the password, returns JWTs)
@@ -47,7 +61,7 @@ Design choices worth knowing:
 - **Approval enforced in code, not by prompt.** Every MCP tool not annotated read-only (`apply_leave`, `approve_leave_request`, `reject_leave_request`, `clock_in`, `clock_out`) goes through `confirm`, a LangGraph `interrupt`. Declined actions never run; Claude gets a tool result saying the user declined. A new message sent while an action is pending declines it, so the history never has a tool call without a result.
 - **Sign in with Horilla, act as that user.** Login checks the username and password against Horilla and keeps only the tokens Horilla returns, never the password. Every tool call carries the signed-in user's Horilla access token to horilla-mcp (in the MCP request's `_meta`), so Horilla itself enforces what each person may see and do. The API renews the access token shortly before it expires; Horilla rotates refresh tokens, so renewals take turns under a row lock in Postgres, even across servers. The browser gets an opaque random session token (only its hash is stored); the Horilla tokens never leave the backend. Each conversation belongs to the user who started it: nobody else can continue it or approve its pending action, even with its id. Sign out deletes the session and revokes the Horilla refresh token; sessions also end after 8 idle hours.
 - **Horizontal scaling.** With `DATABASE_URL` set, the API keeps nothing in memory that matters: sessions, conversation owners, LangGraph checkpoints (so a pending approval proposed on one server can be approved on another) and Settings are all in Postgres. horilla-mcp runs as a separate stateless HTTP service in delegated mode, so it scales the same way. Neither needs sticky sessions. SSE is fine behind a load balancer: each stream is just the response to one `POST`, produced by the server that took it; set the proxy's idle timeout above your longest reply and don't buffer `text/event-stream`. Tokens and API keys are encrypted at rest with a key derived from `SESSION_SECRET`, and the token passed to tools is kept out of saved checkpoints.
-- **Conversations come back.** The sidebar lists each user's conversations, newest first, titled by their first message. Opening one rebuilds the transcript from the LangGraph checkpoint (text, tool chips with their outcome, and the Approve / Decline card if an action is still waiting); the open conversation's id is in the URL (`?c=…`), so a reload or a bookmark returns to it, on any server. Users can delete their own conversations.
+- **Conversations come back.** The sidebar lists each user's conversations, newest first, titled by their first message. Opening one rebuilds the transcript from the LangGraph checkpoint (text, the steps the agent took, and each slip with its stamp, or with its buttons if it's still waiting); the open conversation's id is in the URL (`?c=…`), so a reload or a bookmark returns to it, on any server. Users can delete their own conversations.
 - **MCP client and server.** The assistant consumes horilla-mcp over stdio (one process) or HTTP (a shared service). Tool definitions come from the server's tool list, so new Horilla tools show up without code changes here, and the read-only annotation decides whether they need approval.
 - **A model per message.** Each chat request carries a `model_id` from the models configured in Settings; the graph keeps it in state, so a confirmed action continues on the model that proposed it. `ModelRouter` sends Claude models to the `anthropic` SDK (streaming, adaptive thinking with `effort`, prompt caching, server-side fallback) and every other provider to aisuite. LangGraph handles the loop, per-conversation memory and the human-in-the-loop pause.
 - **One history, two formats.** The conversation is stored in the Anthropic Messages format and never rewritten, so Claude always gets its full content blocks, including thinking blocks, even after other models answered in between. For other providers the history is converted to OpenAI chat messages on the way out (tool_use to tool_calls, tool_result to tool messages, thinking left out of that copy), and their replies are converted back to text and tool_use blocks.
@@ -98,6 +112,25 @@ npm install
 copy .env.example .env.local  # points the UI at http://127.0.0.1:8100
 npm run dev
 ```
+
+### Mobile app (Android and iOS)
+
+The app in `mobile/` is built with Expo (SDK 58) and runs in Expo Go during development. It imports the web app's chat reducer, SSE parser and quick actions from `frontend/src/lib`, so both apps behave the same. Sign-in tokens are kept in the device's secure storage.
+
+```powershell
+cd mobile
+npm install
+npx expo start               # scan the QR code with Expo Go, or press "a" for an Android emulator
+```
+
+The app connects to `http://127.0.0.1:8100` by default (change it under "Server" on the sign-in screen):
+
+- **Android emulator, or a phone on USB:** forward the port once with `adb reverse tcp:8100 tcp:8100` and keep the default.
+- **Phone on the same Wi-Fi:** start the API with `hr-assistant --host 0.0.0.0` and enter your computer's address, e.g. `http://192.168.1.20:8100`.
+
+Admins change Settings in the web app; the mobile app lists the configured models and lets you pick one per message.
+
+### First run
 
 Sign in as `admin` / `Horilla@Demo1`, open **Settings**, add an API key for a provider (Claude Opus 5.5 and Sonnet 5.5 are listed by default), add any other models you want, pick a default and save. Then sign out and try the other [test users](#test-users). In the chat, the picker under the message box chooses the model for each message, and every reply is labelled with the model that wrote it.
 
@@ -180,6 +213,8 @@ cd backend
 .venv\Scripts\python -m pytest -q
 cd ..\frontend
 npm test; npm run typecheck; npm run lint
+cd ..\mobile
+npx tsc --noEmit; npx expo lint
 ```
 
 The tests are offline and cost nothing. The auth tests cover login (Horilla tokens never reach the browser), wrong passwords, every endpoint refusing requests without a session, admin-only Settings, tool calls carrying the signed-in user's own token, conversations private to their owner, the conversation list and reloading a conversation (with a pending card, or a declined action marked), renewing an expiring token (once, even under concurrent requests) and signing out when renewal fails, logout revoking the Horilla token, idle expiry and Horilla's error codes.
@@ -190,7 +225,7 @@ With `TEST_DATABASE_URL` set, three more tests run two API servers against one P
 $env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/dbname"
 .venv\Scripts\python -m pytest -q tests\test_auth.py
 ```
- A scripted fake model drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit, error handling and a different model per message. The model tests cover the settings store (keys never returned, keep and remove semantics, validation, environment keys), the history conversion in both directions, the router with fake aisuite streams (text, tool-call fragments, non-streaming fallback, readable errors) and the settings API. The tool classification is checked against the real horilla-mcp server in process. The frontend tests cover the session token (sent on every call, cleared on a 401), role labels, the event reducer (streaming, tool status, confirm and decline, retry, errors, model labels), the model picker default, reloading a saved conversation, relative times, citation parsing and the SSE parser. One test starts the real horilla-mcp over stdio from Windows' selector loop through the threaded client.
+ A scripted fake model drives the real LangGraph agent through read-only tool calls, approve, decline, a new message while an action is pending, the step limit, error handling and a different model per message. The model tests cover the settings store (keys never returned, keep and remove semantics, validation, environment keys), the history conversion in both directions, the router with fake aisuite streams (text, tool-call fragments, non-streaming fallback, readable errors) and the settings API. The tool classification is checked against the real horilla-mcp server in process. The frontend tests cover the session token (sent on every call, cleared on a 401), role labels, the event reducer (streaming, tool status, confirm and decline, retry, errors, model labels), the model picker default (a model that has a key), reloading a saved conversation, proposed changes becoming pending slips, quick actions per role, the greeting, grouping conversations by day, the leave form's request text and checks, date and citation labels, the SSE parser and its UTF-8 fallback, and citation parsing. The agent tests also cover slips naming what their ids refer to, and the API test a cited handbook section opening. One test starts the real horilla-mcp over stdio from Windows' selector loop through the threaded client.
 
 ## Roadmap
 
@@ -201,6 +236,8 @@ $env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/dbname"
 - [x] Login with Horilla accounts, acting with each user's permissions; admin-only Settings
 - [x] Horizontal scaling: sessions, conversations (Postgres checkpointer) and Settings in Postgres; horilla-mcp as a stateless delegated HTTP service
 - [x] Conversation list: reopen, reload (`?c=` in the URL) and delete saved conversations
+- [x] Redesigned interface: role-aware quick actions, leave form, slips with stamps, citations that open the handbook, dark mode
+- [x] Mobile app (React Native, Expo) sharing the web app's chat logic
 - [ ] pgvector retriever with embeddings in place of keyword search
 - [ ] Evals: groundedness of policy answers and correct tool choice; Langfuse tracing
 - [ ] Deploy (Railway or a VM with Horilla demo data) and a demo GIF
@@ -223,12 +260,19 @@ backend/
     config.py                 settings from env / .env
   tests/test_agent.py, tests/test_models.py, tests/test_auth.py
 frontend/
-  src/lib/chat.ts             chat state and the reducer for SSE events
-  src/lib/api.ts              fetch + SSE parsing, settings API
+  src/lib/chat.ts             chat state and the reducer for SSE events (shared with mobile)
+  src/lib/quick.ts            quick actions, greeting, leave form, slip wording (shared with mobile)
+  src/lib/sse.ts              SSE parser (shared with mobile)
+  src/lib/api.ts              API calls from the browser
   src/lib/auth.ts             session token, signed-in user, role labels
   src/lib/settings.ts         settings types, model picker helpers
   src/app/login/              Sign-in page
   src/app/settings/           Settings page (admins)
-  src/components/             Chat, ConversationList, Transcript, ConfirmCard, Markdown, SettingsForm, LoginForm
+  src/components/             Chat, Home, LeaveForm, Slip, Transcript, ConversationList, Markdown, SettingsForm, LoginForm
   tests/chat.test.ts
+mobile/
+  src/app/                    screens (Expo Router): sign-in, home, chat
+  src/components/             Slip, Transcript, Markdown, Composer, LeaveFormSheet, CitationSheet
+  src/lib/                    API client, session, secure storage
+  metro.config.js             lets the app import ../frontend/src/lib
 ```

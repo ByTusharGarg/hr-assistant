@@ -1,0 +1,24 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ],
+      "@shared/*": [
+        "../frontend/src/lib/*"
+      ]
+    }
+  },
+  "include": [
+    "**/*.ts",
+    "**/*.tsx",
+    ".expo/types/**/*.ts",
+    "expo-env.d.ts",
+    "../frontend/src/lib/chat.ts",
+    "../frontend/src/lib/quick.ts",
+    "../frontend/src/lib/sse.ts",
+    "../frontend/src/lib/settings.ts"
+  ]
+}

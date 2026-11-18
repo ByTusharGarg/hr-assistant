@@ -32,7 +32,7 @@ function draftsFrom(data: SettingsData): Record<string, ProviderDraft> {
 }
 
 const input =
-  "w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900";
+  "w-full rounded-lg bg-paper px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-carbon";
 
 function KeyStatus({ p, draft }: { p: ProviderInfo; draft: ProviderDraft }) {
   if (!p.fields.includes("api_key")) return <Badge tone="neutral">No key needed</Badge>;
@@ -48,7 +48,7 @@ function Badge({ tone, children }: { tone: "ok" | "info" | "warn" | "neutral"; c
     ok: "bg-emerald-50 text-emerald-800 ring-emerald-200 dark:bg-emerald-950 dark:text-emerald-300 dark:ring-emerald-900",
     info: "bg-sky-50 text-sky-800 ring-sky-200 dark:bg-sky-950 dark:text-sky-300 dark:ring-sky-900",
     warn: "bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-950 dark:text-amber-300 dark:ring-amber-900",
-    neutral: "bg-zinc-50 text-zinc-600 ring-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:ring-zinc-800",
+    neutral: "bg-zinc-50 text-zinc-600 ring-rule",
   };
   return <span className={`rounded-full px-2 py-0.5 text-xs ring-1 ${tones[tone]}`}>{children}</span>;
 }
@@ -119,7 +119,7 @@ export function SettingsForm() {
   if (!data) {
     return (
       <Shell>
-        <p className="text-sm text-zinc-500">Loading…</p>
+        <p className="text-sm text-ink-soft">Loading…</p>
       </Shell>
     );
   }
@@ -178,7 +178,7 @@ export function SettingsForm() {
           <h2 id="providers" className="text-lg font-semibold">
             Providers
           </h2>
-          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="text-sm text-ink-soft">
             Keys are stored on the backend and never sent back to the browser. Claude models use the Anthropic SDK;
             the others go through aisuite.
           </p>
@@ -187,7 +187,7 @@ export function SettingsForm() {
           {data.providers.map((p) => {
             const d = drafts[p.key];
             return (
-              <div key={p.key} className="flex flex-col gap-2 rounded-xl p-4 ring-1 ring-zinc-200 dark:ring-zinc-800">
+              <div key={p.key} className="flex flex-col gap-2 rounded-xl p-4 ring-1 ring-rule">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-medium">{p.label}</h3>
                   <KeyStatus p={p} draft={d} />
@@ -210,7 +210,7 @@ export function SettingsForm() {
                       <button
                         type="button"
                         onClick={() => setDraft(p.key, { removeKey: !d.removeKey })}
-                        className="shrink-0 rounded-lg px-3 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+                        className="shrink-0 rounded-lg px-3 text-sm ring-1 ring-rule hover:bg-sheet"
                       >
                         {d.removeKey ? "Keep" : "Remove"}
                       </button>
@@ -243,7 +243,7 @@ export function SettingsForm() {
           <h2 id="models" className="text-lg font-semibold">
             Models
           </h2>
-          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="text-sm text-ink-soft">
             These appear in the chat&apos;s model picker. Each message can use a different one; the default is
             preselected.
           </p>
@@ -252,12 +252,12 @@ export function SettingsForm() {
           {rows.map((r) => {
             const p = providerOf(r.provider);
             return (
-              <li key={r.key} className="grid gap-2 rounded-xl p-4 ring-1 ring-zinc-200 sm:grid-cols-12 dark:ring-zinc-800">
-                <label className="flex flex-col gap-1 text-xs text-zinc-500 sm:col-span-3">
+              <li key={r.key} className="grid gap-2 rounded-xl p-4 ring-1 ring-rule sm:grid-cols-12">
+                <label className="flex flex-col gap-1 text-xs text-ink-soft sm:col-span-3">
                   Name in picker
                   <input value={r.label} onChange={(e) => setRow(r.key, { label: e.target.value })} className={input} />
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-zinc-500 sm:col-span-3">
+                <label className="flex flex-col gap-1 text-xs text-ink-soft sm:col-span-3">
                   Provider
                   <select
                     value={r.provider}
@@ -276,7 +276,7 @@ export function SettingsForm() {
                     ))}
                   </select>
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-zinc-500 sm:col-span-3">
+                <label className="flex flex-col gap-1 text-xs text-ink-soft sm:col-span-3">
                   Model name
                   <input
                     value={r.model}
@@ -285,7 +285,7 @@ export function SettingsForm() {
                     className={input}
                   />
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-zinc-500 sm:col-span-3">
+                <label className="flex flex-col gap-1 text-xs text-ink-soft sm:col-span-3">
                   Effort
                   <select
                     value={r.effort ?? ""}
@@ -331,18 +331,18 @@ export function SettingsForm() {
           onClick={() =>
             setRows((rs) => [...rs, { key: newKey(), id: "", label: "", provider: "openai", model: "", effort: null }])
           }
-          className="self-start rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+          className="self-start rounded-lg px-3 py-1.5 text-sm ring-1 ring-rule hover:bg-sheet"
         >
           Add model
         </button>
       </section>
 
-      <div className="sticky bottom-0 flex items-center gap-3 border-t border-zinc-200 bg-[var(--background)] py-3 dark:border-zinc-800">
+      <div className="sticky bottom-0 flex items-center gap-3 border-t border-rule bg-paper py-3">
         <button
           type="button"
           onClick={save}
           disabled={saving}
-          className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-40"
+          className="rounded-lg bg-carbon px-4 py-2 text-sm font-medium text-white hover:bg-carbon-deep disabled:opacity-40"
         >
           {saving ? "Saving…" : "Save settings"}
         </button>
@@ -362,11 +362,11 @@ export function SettingsForm() {
 function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-dvh flex-col">
-      <header className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+      <header className="flex items-center justify-between border-b border-rule px-4 py-3">
         <h1 className="text-base font-semibold">Settings</h1>
         <Link
           href="/"
-          className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
+          className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-rule hover:bg-sheet"
         >
           Back to chat
         </Link>

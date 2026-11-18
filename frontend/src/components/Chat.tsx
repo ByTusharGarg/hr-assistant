@@ -16,17 +16,12 @@ import {
   sendMessage,
 } from "@/lib/api";
 import { getToken, roleLabel, UnauthorizedError, type User } from "@/lib/auth";
+import type { QuickAction } from "@/lib/quick";
 import { pickModel, type SettingsData } from "@/lib/settings";
-import { ConfirmCard } from "./ConfirmCard";
 import { ConversationList } from "./ConversationList";
+import { Home } from "./Home";
+import { LeaveForm } from "./LeaveForm";
 import { Transcript } from "./Transcript";
-
-const SUGGESTIONS = [
-  "How much leave do I have left?",
-  "Can I carry forward unused casual leave?",
-  "Which holidays are coming up?",
-  "Show my team's leave requests waiting for approval",
-];
 
 const MODEL_KEY = "hr-assistant:model";
 
@@ -53,6 +48,7 @@ export function Chat() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [conversations, setConversations] = useState<Conversation[] | null>(null);
   const [showList, setShowList] = useState(false); // the list on small screens
+  const [leaveFormOpen, setLeaveFormOpen] = useState(false);
   const openingRef = useRef<string | null>(null); // conversation in the URL, being loaded
 
   useEffect(() => {
@@ -60,9 +56,8 @@ export function Chat() {
     modelRef.current = modelId;
   }, [state, modelId]);
 
-  // Check the session and load the configured models. This effect also re-runs when the
-  // user comes back from another page (Settings, or Sign in as someone else), so the
-  // picker reflects saved changes and a different session starts a fresh conversation.
+  // Check the session and load models and conversations. This also re-runs when the user
+  // comes back from another page (Settings, or signing in as someone else).
   useEffect(() => {
     const token = getToken();
     if (!token) {
@@ -135,17 +130,14 @@ export function Chat() {
         if (event.type === "done") finished = true;
         dispatch({ type: "event", event });
       }
-      if (!finished) dispatch({ type: "failed", message: "The connection to the assistant was lost." });
+      if (!finished) dispatch({ type: "failed", message: "The connection to the assistant dropped. Send your message again." });
     } catch (e) {
       if (e instanceof UnauthorizedError) {
         dispatch({ type: "failed", message: e.message });
         router.replace("/login");
         return;
       }
-      dispatch({
-        type: "failed",
-        message: `Could not reach the assistant at ${API_URL}. Is the backend running?`,
-      });
+      dispatch({ type: "failed", message: `Can't reach the assistant at ${API_URL}. Check that the backend is running.` });
       setStatus({ state: "down" });
     }
   }
@@ -209,7 +201,7 @@ export function Chat() {
     setDraft("");
     const { pending, threadId } = stateRef.current;
     if (pending && threadId) {
-      // Typing a new message instead of answering the card declines the action first,
+      // Typing a new message instead of answering the slip cancels it first,
       // so its result stays with the turn that asked for it.
       dispatch({ type: "resolve", approved: false });
       await consume(confirmActions(threadId, false));
@@ -229,152 +221,133 @@ export function Chat() {
     inputRef.current?.focus();
   }
 
+  function quickAction(a: QuickAction) {
+    if (a.form === "leave") setLeaveFormOpen(true);
+    else if (a.prompt) void send(a.prompt);
+  }
+
   const empty = state.turns.length === 0;
   const models = status.state === "up" ? status.settings.models : [];
   const user = status.state === "up" ? status.user : null;
   const selected = models.find((m) => m.id === modelId);
   const noUsableModel = status.state === "up" && !models.some((m) => m.available);
+  const canSend = !state.busy && !!selected?.available;
 
   return (
-    <div className="flex h-dvh flex-col">
-      <header className="flex items-center justify-between gap-3 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setShowList((v) => !v)}
-            aria-expanded={showList}
-            aria-controls="conversations"
-            className="rounded-lg px-2 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 md:hidden dark:ring-zinc-700 dark:hover:bg-zinc-900"
-          >
-            Chats
-          </button>
-          <div>
-          <h1 className="text-base font-semibold">HR Assistant</h1>
-          <p className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
-            <span
-              aria-hidden
-              className={`h-1.5 w-1.5 rounded-full ${
-                status.state === "up" ? "bg-emerald-500" : status.state === "down" ? "bg-red-500" : "bg-zinc-400"
-              }`}
-            />
-            {status.state === "up" && "Connected"}
-            {status.state === "down" && "Backend offline"}
-            {status.state === "checking" && "Connecting…"}
-          </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          {user && (
-            <p className="hidden text-right text-xs leading-tight sm:block">
-              <span className="block font-medium text-zinc-800 dark:text-zinc-200">{user.name}</span>
-              <span className="text-zinc-500 dark:text-zinc-400">{roleLabel(user)}</span>
-            </p>
-          )}
-          {user?.is_admin && (
-            <Link
-              href="/settings"
-              className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 dark:ring-zinc-700 dark:hover:bg-zinc-900"
-            >
-              Settings
-            </Link>
-          )}
-          <button
-            type="button"
-            onClick={newChat}
-            disabled={state.busy || empty}
-            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
-          >
-            New chat
-          </button>
-          {user && (
-            <button
-              type="button"
-              onClick={signOut}
-              disabled={state.busy}
-              className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-zinc-300 hover:bg-zinc-50 disabled:opacity-40 dark:ring-zinc-700 dark:hover:bg-zinc-900"
-            >
-              Sign out
-            </button>
-          )}
-        </div>
-      </header>
-
-      <div className="relative flex min-h-0 flex-1">
+    <div className="flex h-dvh">
+      {showList && (
+        <button
+          type="button"
+          aria-label="Close conversations"
+          onClick={() => setShowList(false)}
+          className="fixed inset-0 z-20 bg-ink/30 md:hidden"
+        />
+      )}
       <aside
         id="conversations"
         className={`${
-          showList ? "absolute inset-y-0 left-0 z-10 flex shadow-lg" : "hidden"
-        } w-64 shrink-0 flex-col gap-2 overflow-y-auto border-r border-zinc-200 bg-white p-2 md:static md:flex md:shadow-none dark:border-zinc-800 dark:bg-zinc-950`}
+          showList ? "fixed inset-y-0 left-0 z-30 flex shadow-xl" : "hidden"
+        } w-72 shrink-0 flex-col border-r border-rule bg-paper md:static md:flex md:shadow-none`}
       >
-        <h2 className="px-3 pt-1 text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-          Conversations
-        </h2>
-        <ConversationList
-          conversations={conversations}
-          activeId={state.threadId}
-          disabled={state.busy}
-          onOpen={openConversation}
-          onDelete={removeConversation}
-        />
-      </aside>
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6">
-          {noUsableModel && (
-            <p className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:ring-amber-900">
-              No model has an API key yet.{" "}
-              {user?.is_admin ? (
-                <>
-                  <Link href="/settings" className="font-medium underline">
-                    Add one in Settings
-                  </Link>{" "}
-                  to start chatting.
-                </>
-              ) : (
-                "Ask an admin to add one in Settings."
-              )}
-            </p>
-          )}
-          {empty ? (
-            <div className="mt-[12vh] flex flex-col items-center gap-6 text-center">
-              <div>
-                <h2 className="text-2xl font-semibold">How can I help?</h2>
-                <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-                  Ask about HR policy, or check and apply for leave. Changes in Horilla always ask for your
-                  approval first.
-                </p>
-              </div>
-              <div className="grid w-full gap-2 sm:grid-cols-2">
-                {SUGGESTIONS.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => send(s)}
-                    disabled={state.busy}
-                    className="rounded-xl px-4 py-3 text-left text-sm ring-1 ring-zinc-200 hover:bg-zinc-50 dark:ring-zinc-800 dark:hover:bg-zinc-900"
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <Transcript turns={state.turns} busy={state.busy} />
-          )}
-          {state.pending && !state.busy && <ConfirmCard actions={state.pending} onDecide={decide} />}
-          <div ref={bottomRef} />
+        <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
+          <span aria-hidden className="grid h-8 w-8 place-items-center rounded-md bg-carbon text-sm font-extrabold text-white dark:text-paper">
+            HR
+          </span>
+          <span className="text-lg font-extrabold tracking-tight">HR Assistant</span>
         </div>
-      </main>
-      </div>
+        <div className="px-3 pb-3">
+          <button
+            type="button"
+            onClick={newChat}
+            disabled={state.busy}
+            className="w-full rounded-lg border border-dashed border-carbon/50 px-3 py-2 text-left font-bold text-carbon hover:bg-carbon-wash disabled:opacity-50"
+          >
+            + New conversation
+          </button>
+        </div>
+        <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-4" aria-label="Conversations">
+          <ConversationList
+            conversations={conversations}
+            activeId={state.threadId}
+            disabled={state.busy}
+            onOpen={openConversation}
+            onDelete={removeConversation}
+          />
+        </nav>
+        <div className="border-t border-rule px-4 py-3">
+          {user ? (
+            <>
+              <p className="font-bold leading-tight">{user.name}</p>
+              <p className="text-sm text-ink-soft">{roleLabel(user)}</p>
+              <div className="mt-2 flex gap-3 text-sm">
+                {user.is_admin && (
+                  <Link href="/settings" className="text-carbon underline underline-offset-2">
+                    Settings
+                  </Link>
+                )}
+                <button type="button" onClick={signOut} disabled={state.busy} className="text-ink-soft underline underline-offset-2 hover:text-ink">
+                  Sign out
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-ink-soft">{status.state === "down" ? "Backend offline" : "Connecting…"}</p>
+          )}
+        </div>
+      </aside>
 
-      <footer className="border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
-        <form
-          className="mx-auto flex max-w-3xl flex-col gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            send(draft);
-          }}
-        >
-          <div className="flex items-end gap-2">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center justify-between gap-3 border-b border-rule px-4 py-2.5 md:hidden">
+          <button
+            type="button"
+            onClick={() => setShowList(true)}
+            aria-expanded={showList}
+            aria-controls="conversations"
+            className="rounded-md px-2.5 py-1.5 font-bold ring-1 ring-rule"
+          >
+            Conversations
+          </button>
+          <button type="button" onClick={newChat} disabled={state.busy || empty} className="rounded-md px-2.5 py-1.5 text-carbon ring-1 ring-rule disabled:opacity-40">
+            New
+          </button>
+        </header>
+
+        <main className="flex-1 overflow-y-auto">
+          <div className="mx-auto flex max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+            {status.state === "down" && (
+              <p role="alert" className="border-l-2 border-redpen pl-3 text-redpen">
+                Can&apos;t reach the assistant at {API_URL}. Check that the backend is running, then reload.
+              </p>
+            )}
+            {noUsableModel && (
+              <p className="border-l-2 border-marigold pl-3 text-ink">
+                No model has an API key yet.{" "}
+                {user?.is_admin ? (
+                  <Link href="/settings" className="font-bold text-carbon underline">
+                    Add one in Settings
+                  </Link>
+                ) : (
+                  "Ask an admin to add one in Settings."
+                )}
+              </p>
+            )}
+            {empty ? (
+              <Home user={user} disabled={!canSend} onAction={quickAction} />
+            ) : (
+              <Transcript turns={state.turns} busy={state.busy} onDecide={decide} />
+            )}
+            <div ref={bottomRef} />
+          </div>
+        </main>
+
+        <footer className="px-4 pb-4 pt-2 sm:px-6">
+          <form
+            className="mx-auto max-w-3xl rounded-2xl bg-sheet p-2 shadow-[0_1px_0_var(--rule),0_10px_30px_-18px_rgb(28_35_64/0.5)] ring-1 ring-rule focus-within:ring-2 focus-within:ring-carbon"
+            onSubmit={(e) => {
+              e.preventDefault();
+              send(draft);
+            }}
+          >
             <label htmlFor="message" className="sr-only">
               Message
             </label>
@@ -391,39 +364,44 @@ export function Chat() {
                   send(draft);
                 }
               }}
-              placeholder={
-                state.pending ? "Or type a reply (this declines the pending action)…" : "Ask about leave, holidays, policy…"
-              }
-              className="field-sizing-content max-h-40 min-h-11 flex-1 resize-none rounded-xl bg-zinc-100 px-4 py-2.5 outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900"
+              placeholder={state.pending ? "Or type a reply (this cancels the slip above)…" : "Ask about leave, policy or your team…"}
+              className="field-sizing-content block max-h-40 min-h-11 w-full resize-none bg-transparent px-3 py-2 text-[1.05rem] outline-none placeholder:text-ink-soft focus-visible:outline-none"
             />
-            <button
-              type="submit"
-              disabled={state.busy || !draft.trim() || !selected?.available}
-              className="h-11 rounded-xl bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-40"
-            >
-              Send
-            </button>
-          </div>
-          {models.length > 0 && (
-            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-              <label htmlFor="model">Model for this message</label>
-              <select
-                id="model"
-                value={modelId ?? ""}
-                onChange={(e) => chooseModel(e.target.value)}
-                className="max-w-[60%] rounded-md bg-zinc-100 px-2 py-1 text-zinc-800 outline-none focus:ring-2 focus:ring-sky-500 dark:bg-zinc-900 dark:text-zinc-200"
+            <div className="flex items-center justify-between gap-2 px-1">
+              {models.length > 0 ? (
+                <label className="flex min-w-0 items-center gap-1.5 text-sm text-ink-soft">
+                  <span className="shrink-0">Model</span>
+                  <select
+                    id="model"
+                    aria-label="Model for this message"
+                    value={modelId ?? ""}
+                    onChange={(e) => chooseModel(e.target.value)}
+                    className="min-w-0 max-w-56 truncate rounded-md bg-paper px-2 py-1 text-ink outline-none ring-1 ring-rule focus:ring-2 focus:ring-carbon"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id} disabled={!m.available}>
+                        {m.label}
+                        {m.available ? "" : " (no API key)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <span />
+              )}
+              <button
+                type="submit"
+                disabled={!canSend || !draft.trim()}
+                className="rounded-xl bg-carbon px-4 py-2 font-bold text-white hover:bg-carbon-deep disabled:opacity-40 dark:text-paper"
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id} disabled={!m.available}>
-                    {m.label}
-                    {m.available ? "" : " (no API key)"}
-                  </option>
-                ))}
-              </select>
+                Send
+              </button>
             </div>
-          )}
-        </form>
-      </footer>
+          </form>
+        </footer>
+      </div>
+
+      <LeaveForm open={leaveFormOpen} onClose={() => setLeaveFormOpen(false)} onSubmit={(prompt) => void send(prompt)} />
     </div>
   );
 }
