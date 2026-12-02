@@ -44,6 +44,7 @@ jobs:
       - name: Run backend tests
         working-directory: backend
         env:
+          HORILLA_MCP_DELEGATED: "1"
           TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/hr_assistant_test
         run: pytest -q
 
