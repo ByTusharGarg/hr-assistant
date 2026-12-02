@@ -3,7 +3,8 @@
 FROM python:3.13-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HANDBOOK_PATH=/app/data/handbook.md
 
 WORKDIR /app
 

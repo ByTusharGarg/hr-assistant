@@ -81,6 +81,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
       ADMIN_USERS: ${ADMIN_USERS:-admin}
       CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      HANDBOOK_PATH: ${HANDBOOK_PATH:-/app/data/handbook.md}
       RAG_MODE: ${RAG_MODE:-pgvector}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}

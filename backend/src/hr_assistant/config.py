@@ -8,7 +8,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
+_PKG_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = _PKG_ROOT if (_PKG_ROOT / "data").is_dir() else Path.cwd()
 
 
 def load_dotenv(path: Path = BACKEND_DIR / ".env") -> None:
