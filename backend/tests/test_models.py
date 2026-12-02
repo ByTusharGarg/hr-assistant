@@ -12,7 +12,15 @@ from hr_assistant.agent import Agent
 from hr_assistant.api import create_app
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever
-from hr_assistant.llm import ModelError, ModelRouter, to_anthropic_turn, to_openai_messages
+from hr_assistant.llm import (
+    ModelError,
+    ModelRouter,
+    _anthropic_messages,
+    call_gemini,
+    to_anthropic_turn,
+    to_gemini_contents,
+    to_openai_messages,
+)
 from hr_assistant.model_discovery import fetch_provider_models, sync_available_models
 from hr_assistant.models import ModelEntry, SettingsError, SettingsStore
 from hr_assistant.storage import MemoryStorage
@@ -353,3 +361,67 @@ async def test_put_settings_and_sync_endpoint_update_models(tmp_path):
             assert (await client.post("/api/settings/sync", headers=emma)).status_code == 403
             synced = (await client.post("/api/settings/sync", headers=admin)).json()
             assert synced["warnings"] == [] and [m["model"] for m in synced["models"]] == ["gemini-3.5-flash-lite"]
+
+
+async def test_fetch_gemini_drops_restricted_404_models():
+    def handler(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"models": [
+                {"name": "models/gemini-4-argon", "displayName": "Gemini 4 Argon", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-carbon", "displayName": "Gemini 4 Carbon", "supportedGenerationMethods": ["generateContent"]},
+            ]})
+        if "gemini-4-argon:generateContent" in str(req.url):
+            return httpx.Response(404, json={"error": {"code": 404, "message": "no longer available to new users"}})
+        return httpx.Response(200, json={"candidates": []})
+
+    models = await fetch_provider_models("gemini", {"api_key": "k"}, transport=httpx.MockTransport(handler))
+    assert [m.model for m in models] == ["gemini-4-carbon"]
+
+
+async def test_gemini_preserves_thought_signature_and_strips_for_claude():
+    sig = b"sig-bytes-123"
+
+    class FakeGeminiClient:
+        def __init__(self):
+            self.calls = []
+            self.aio = NS(models=self)
+
+        async def generate_content_stream(self, model, contents, config=None):
+            self.calls.append((model, contents, config))
+
+            async def gen():
+                yield NS(candidates=[NS(finish_reason=None, content=NS(parts=[
+                    NS(thought=True, text="thinking", thought_signature=None),
+                    NS(thought=False, text="Checking ", thought_signature=None, function_call=None),
+                    NS(thought=False, text=None, thought_signature=sig,
+                       function_call=NS(id="fc_1", name="search_handbook", args={"query": "carry forward"})),
+                ]))])
+                yield NS(candidates=[NS(finish_reason="STOP", content=NS(parts=[]))])
+
+            return gen()
+
+    fake = FakeGeminiClient()
+    entry = NS(id="gem", label="Gemini", provider="gemini", model="gemini-3.5-flash-lite", effort=None)
+    events = []
+    turn = await call_gemini(fake, entry, "SYS", [{"role": "user", "content": "carry forward?"}],
+                             [{"name": "search_handbook", "description": "Search", "input_schema": {"type": "object"}}],
+                             events.append)
+    assert turn["stop_reason"] == "tool_use"
+    tool_block = next(b for b in turn["content"] if b["type"] == "tool_use")
+    assert tool_block["_thought_signature"]
+
+    # Round-tripping history back to Gemini restores the exact thought_signature bytes on function_call.
+    msgs = [
+        {"role": "user", "content": "carry forward?"},
+        {"role": "assistant", "content": turn["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_block["id"], "content": "Up to 10 days."}]},
+    ]
+    gem_contents = to_gemini_contents(msgs)
+    model_parts = gem_contents[1].parts
+    fc_part = next(p for p in model_parts if p.function_call is not None)
+    assert fc_part.thought_signature == sig
+
+    # Switching back to Claude strips Gemini-internal keys and Gemini thought blocks.
+    claude_msgs = _anthropic_messages(msgs)
+    assert "thought_signature" not in json.dumps(claude_msgs)
+    assert "_gemini_thought" not in json.dumps(claude_msgs)

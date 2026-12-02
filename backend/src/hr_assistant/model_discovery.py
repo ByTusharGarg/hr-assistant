@@ -31,8 +31,8 @@ _OPENAI_BASE_URLS: dict[str, str] = {
 
 _EXCLUDED_RE = re.compile(
     r"(embed|embedding|whisper|tts|audio|speech|transcrib|dall-e|image|imagen|"
-    r"veo|sora|moderation|guard|rerank|ocr|aqa|robotics|computer-use|deep-research|"
-    r"babbage|davinci|realtime|search-preview|learnlm)",
+    r"veo|sora|lyria|nano-banana|moderation|guard|rerank|ocr|aqa|robotics|"
+    r"computer-use|deep-research|babbage|davinci|realtime|search-preview|learnlm)",
     re.IGNORECASE,
 )
 
@@ -120,7 +120,8 @@ async def fetch_provider_models(
             entries.sort(key=lambda e: ("flash" not in e.model, "pro" not in e.model, e.model), reverse=False)
             # Put newer versions (e.g. 3.x before 2.x before 1.x) first while keeping flash near top.
             entries.sort(key=lambda e: _gemini_rank(e.model))
-            return _dedupe(entries)
+            entries = _dedupe(entries)
+            return await _drop_restricted_gemini(client, api_key, entries)
 
         if provider == "ollama":
             base_url = (cfg.get("base_url") or "http://127.0.0.1:11434").rstrip("/")
@@ -146,6 +147,33 @@ async def fetch_provider_models(
         if provider == "openai":
             entries.sort(key=lambda e: (not e.model.startswith(("gpt-5", "gpt-4", "o3", "o4")), e.model))
         return _dedupe(entries)
+
+
+async def _drop_restricted_gemini(
+    client: httpx.AsyncClient, api_key: str, entries: list[ModelEntry], probe_count: int = 8
+) -> list[ModelEntry]:
+    """Probe the top candidates so deprecated/new-user-blocked models aren't picked as default."""
+    head = entries[:probe_count]
+    if not head:
+        return entries
+
+    async def allowed(entry: ModelEntry) -> bool:
+        try:
+            resp = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{entry.model}:generateContent",
+                headers={"x-goog-api-key": api_key},
+                json={
+                    "contents": [{"parts": [{"text": "hi"}]}],
+                    "generationConfig": {"maxOutputTokens": 1},
+                },
+            )
+            return resp.status_code not in (403, 404)
+        except Exception:
+            return True
+
+    checks = await asyncio.gather(*(allowed(e) for e in head))
+    kept_head = [e for e, ok in zip(head, checks) if ok]
+    return kept_head + entries[probe_count:] or entries
 
 
 def _gemini_rank(model_id: str) -> tuple:
