@@ -1,0 +1,124 @@
+# Production stack for Option 1: single ARM64/x86_64 VM (e.g. Oracle Cloud Always Free)
+# paired with Vercel (Next.js frontend) and free-tier Gemini/Groq APIs.
+#
+# Run:
+#   docker compose --env-file .env.prod up -d
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: postgres
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  horilla:
+    build: https://github.com/horilla-opensource/horilla.git#2.0
+    restart: unless-stopped
+    environment:
+      DJANGO_SETTINGS_MODULE: horilla.settings
+      HORILLA_ENV: production
+      SECRET_KEY: ${HORILLA_SECRET_KEY:?HORILLA_SECRET_KEY is required}
+      DEBUG: "0"
+      SECURE_SSL_REDIRECT: "0"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      ALLOWED_HOSTS: localhost,127.0.0.1,horilla,${HORILLA_DOMAIN:-horilla.local}
+      CSRF_TRUSTED_ORIGINS: https://${API_DOMAIN:-localhost},http://localhost:8000
+      TIME_ZONE: ${TIME_ZONE:-Asia/Kolkata}
+      DB_INIT_PASSWORD: ${HORILLA_DB_INIT_PASSWORD:?HORILLA_DB_INIT_PASSWORD is required}
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/horilla_db
+    volumes:
+      - horilla_media:/app/media
+      - horilla_static:/app/staticfiles
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      start_period: 10m
+      retries: 5
+
+  horilla-mcp:
+    image: ${MCP_IMAGE:-ghcr.io/bytushargarg/horilla-mcp:latest}
+    command: ["horilla-mcp", "--http", "--delegated", "--host", "0.0.0.0", "--port", "9000"]
+    restart: unless-stopped
+    environment:
+      HORILLA_URL: http://horilla:8000
+      HORILLA_MCP_DELEGATED: "1"
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required}
+    depends_on:
+      horilla:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('127.0.0.1', 9000), 2); s.close()\""]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+  backend:
+    image: ${BACKEND_IMAGE:-ghcr.io/bytushargarg/hr-assistant-backend:latest}
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8100"
+      HORILLA_URL: http://horilla:8000
+      HORILLA_MCP_URL: http://horilla-mcp:9000/mcp
+      HORILLA_MCP_TOKEN: ${MCP_AUTH_TOKEN}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/hr_assistant
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      ADMIN_USERS: ${ADMIN_USERS:-admin}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      RAG_MODE: ${RAG_MODE:-pgvector}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      horilla-mcp:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?API_DOMAIN is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  horilla_media:
+  horilla_static:
+  caddy_data:
+  caddy_config:

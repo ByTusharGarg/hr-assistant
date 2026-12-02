@@ -1,0 +1,11 @@
+{$API_DOMAIN} {
+    encode gzip zstd
+
+    # Stream Server-Sent Events (/api/chat, /api/chat/*/confirm) without buffering.
+    reverse_proxy backend:8100 {
+        flush_interval -1
+        transport http {
+            read_timeout 5m
+        }
+    }
+}

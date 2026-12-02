@@ -39,7 +39,7 @@ FastAPI (any number of copies) ── /api/auth/login ──► Horilla (checks 
    │
    └─ LangGraph agent ──► ModelRouter ─┬─► Claude: Anthropic SDK
         │                              └─► others: aisuite
-        ├── search_handbook ──► handbook retriever (keyword now, pgvector next)
+        ├── search_handbook ──► pgvector RAG in Postgres (keyword fallback without DB/key)
         └── 14 Horilla tools ──► MCP client ──HTTP──► horilla-mcp --delegated (any number
                                  (user's JWT in each      of copies) ──REST as that user──► Horilla
                                   call's _meta)
@@ -204,6 +204,10 @@ Events (`data: {json}`): `thread`, `model` (which model is answering), `text`, `
 | `HORILLA_MCP_URL`, `HORILLA_MCP_TOKEN` | | a shared `horilla-mcp --http --delegated` and its `MCP_AUTH_TOKEN`; unset starts horilla-mcp over stdio |
 | `MAX_SESSIONS` | `10000` | most people signed in at once |
 | `HANDBOOK_PATH` | `data/handbook.md` | your policy handbook (Markdown, `##`/`###` sections) |
+| `RAG_MODE` | `auto` | `auto` (pgvector with `DATABASE_URL` + embedding key, else keyword), `pgvector`, or `keyword` |
+| `EMBEDDING_PROVIDER` | | `openai`, `gemini`, `ollama`, `mistral`, or `openrouter` (auto-detected from Settings/env if unset) |
+| `EMBEDDING_MODEL` | | override default embedding model (e.g. `text-embedding-3-small`, `gemini-embedding-001`, `nomic-embed-text`) |
+| `EMBEDDING_DIMENSIONS` | | optional output vector dimension override |
 | `CORS_ORIGINS` | `http://localhost:3000` | the UI's origin |
 
 ## Tests
@@ -238,7 +242,7 @@ $env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/dbname"
 - [x] Conversation list: reopen, reload (`?c=` in the URL) and delete saved conversations
 - [x] Redesigned interface: role-aware quick actions, leave form, slips with stamps, citations that open the handbook, dark mode
 - [x] Mobile app (React Native, Expo) sharing the web app's chat logic
-- [ ] pgvector retriever with embeddings in place of keyword search
+- [x] pgvector retriever with embeddings in place of keyword search
 - [ ] Evals: groundedness of policy answers and correct tool choice; Langfuse tracing
 - [ ] Deploy (Railway or a VM with Horilla demo data) and a demo GIF
 
@@ -255,10 +259,11 @@ backend/
     models.py                 providers, model list and keys (settings.json), validation
     tools.py                  MCP tools + search_handbook, approval classification
     mcp_thread.py             stdio MCP client on its own loop (Windows + Postgres)
-    handbook.py               Markdown chunking and retrieval
+    embeddings.py             embedding clients (OpenAI, Gemini, Ollama, Mistral, OpenRouter)
+    handbook.py               Markdown chunking, pgvector RAG and keyword fallback
     api.py                    FastAPI SSE endpoints, startup wiring
     config.py                 settings from env / .env
-  tests/test_agent.py, tests/test_models.py, tests/test_auth.py
+  tests/test_agent.py, tests/test_models.py, tests/test_auth.py, tests/test_rag.py
 frontend/
   src/lib/chat.ts             chat state and the reducer for SSE events (shared with mobile)
   src/lib/quick.ts            quick actions, greeting, leave form, slip wording (shared with mobile)

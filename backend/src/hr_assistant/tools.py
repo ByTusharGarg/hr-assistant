@@ -7,6 +7,7 @@ rule is enforced in code by the agent graph, not left to the model.
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -89,7 +90,12 @@ class ToolBox:
             query = args.get("query")
             if not isinstance(query, str) or not query.strip():
                 return ToolOutcome("search_handbook needs a non-empty 'query' string.", True)
-            hits = self.retriever.search(query, k=3)
+            try:
+                hits = self.retriever.search(query, k=3)
+                if inspect.isawaitable(hits):
+                    hits = await hits
+            except Exception as e:
+                return ToolOutcome(f"Could not search the handbook: {e}", True)
             if not hits:
                 return ToolOutcome("No handbook section matched. Say the handbook doesn't cover it.")
             return ToolOutcome(json.dumps(

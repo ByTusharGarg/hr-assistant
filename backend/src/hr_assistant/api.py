@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -45,7 +46,8 @@ from pydantic import BaseModel, Field
 from .agent import Agent, ModelFn
 from .auth import AuthError, HorillaAuth, Session, SessionManager
 from .config import Settings
-from .handbook import KeywordRetriever
+from .embeddings import resolve_embedder
+from .handbook import KeywordRetriever, PgVectorRetriever, Retriever
 from .llm import ModelRouter
 from .mcp_thread import ThreadedClient, needs_own_loop
 from .models import SettingsError, SettingsStore, default_settings
@@ -87,15 +89,33 @@ def make_storage(settings: Settings) -> Storage:
     return MemoryStorage(settings.settings_path)
 
 
+def make_retriever(settings: Settings, storage: Storage, store: SettingsStore) -> Retriever:
+    mode = settings.rag_mode
+    if mode not in ("auto", "pgvector", "keyword"):
+        raise SystemExit(f"Invalid RAG_MODE {mode!r}; expected 'auto', 'pgvector', or 'keyword'.")
+    if mode == "keyword":
+        return KeywordRetriever.from_file(settings.handbook_path)
+    if isinstance(storage, PostgresStorage):
+        return PgVectorRetriever.from_file(
+            storage.pool,
+            settings.handbook_path,
+            lambda: resolve_embedder(store, settings),
+            strict=(mode == "pgvector"),
+        )
+    if mode == "pgvector":
+        raise SystemExit("RAG_MODE=pgvector requires DATABASE_URL to be set.")
+    return KeywordRetriever.from_file(settings.handbook_path)
+
+
 def mcp_transport(settings: Settings):
     """horilla-mcp over HTTP when HORILLA_MCP_URL is set, else one stdio process; both in
     delegated mode, so each call runs as the user whose token it carries."""
     if settings.mcp_url:
-        import httpx2
+        import httpx
         from mcp.client.streamable_http import streamable_http_client
 
         headers = {"Authorization": f"Bearer {settings.mcp_token}"} if settings.mcp_token else {}
-        http = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=120))
+        http = httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(30, read=120))
         return streamable_http_client(settings.mcp_url, http_client=http)
     return StdioServerParameters(command=settings.mcp_command, env={
         "HORILLA_URL": settings.horilla_url, "HORILLA_MCP_DELEGATED": "1"})
@@ -125,7 +145,10 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
                 transport = mcp_transport(settings)
                 client = ThreadedClient(transport) if needs_own_loop(transport) else Client(transport)
                 mcp = await stack.enter_async_context(client)
-                tools = await ToolBox(mcp, KeywordRetriever.from_file(settings.handbook_path)).load()
+                retriever = make_retriever(settings, storage, settings_store)
+                if isinstance(retriever, PgVectorRetriever):
+                    await retriever.setup()
+                tools = await ToolBox(mcp, retriever).load()
             state["store"] = settings_store
             state["agent"] = Agent(model or ModelRouter(settings_store, settings), tools, settings,
                                    checkpointer=storage.checkpointer)
@@ -215,6 +238,8 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
     @app.get("/api/handbook/{section_id}")
     async def handbook_section(section_id: str, _: Session = Depends(current)):
         chunk = state["agent"].toolbox.retriever.get(section_id)
+        if inspect.isawaitable(chunk):
+            chunk = await chunk
         if chunk is None:
             raise HTTPException(404, "No such handbook section.")
         return {"id": chunk.id, "section": chunk.section, "text": chunk.text}

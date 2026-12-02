@@ -48,6 +48,12 @@ class Settings:
     # and Settings. Unset: everything stays in this process (one server only).
     database_url: str | None = None
     session_secret: str | None = None  # encrypts Horilla tokens and API keys in Postgres
+    # Handbook RAG: "auto" uses pgvector when DATABASE_URL and an embedding provider are set
+    # (else falls back to keyword search); "pgvector" requires it; "keyword" forces TF-IDF.
+    rag_mode: str = "auto"
+    embedding_provider: str | None = None
+    embedding_model: str | None = None
+    embedding_dimensions: int | None = None
     # horilla-mcp as a shared HTTP service (`horilla-mcp --http --delegated`). Unset: the API
     # starts one horilla-mcp over stdio, also in delegated mode.
     mcp_url: str | None = None
@@ -72,6 +78,11 @@ class Settings:
         s.max_sessions = int(os.environ.get("MAX_SESSIONS", s.max_sessions))
         s.database_url = os.environ.get("DATABASE_URL") or None
         s.session_secret = os.environ.get("SESSION_SECRET") or None
+        s.rag_mode = (os.environ.get("RAG_MODE") or s.rag_mode).strip().lower()
+        s.embedding_provider = (os.environ.get("EMBEDDING_PROVIDER") or "").strip().lower() or None
+        s.embedding_model = (os.environ.get("EMBEDDING_MODEL") or "").strip() or None
+        if dims := os.environ.get("EMBEDDING_DIMENSIONS"):
+            s.embedding_dimensions = int(dims)
         s.mcp_url = os.environ.get("HORILLA_MCP_URL") or None
         s.mcp_token = os.environ.get("HORILLA_MCP_TOKEN") or None
         if origins := os.environ.get("CORS_ORIGINS"):

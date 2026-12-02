@@ -1,18 +1,29 @@
 """HR policy handbook: split into sections and searched for the agent's search_handbook tool.
 
-This first version ranks sections by keyword overlap in memory, which is enough for a
-handbook of a few dozen sections and needs no database. The Retriever interface is
-what a pgvector (embedding) retriever will implement later.
+Supports two Retriever implementations:
+- KeywordRetriever: in-memory TF-IDF scoring (used when DATABASE_URL is unset, in offline
+  tests, or as a fallback before an embedding key is configured).
+- PgVectorRetriever: stores section embeddings in Postgres (`hr_handbook_chunks`) using
+  pgvector and ranks sections by cosine similarity (`<=>`).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import logging
 import math
 import re
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from .embeddings import Embedder
+
+log = logging.getLogger(__name__)
 
 STOPWORDS = set(
     "a an and are as at be by can do does for from has have how i if in is it its my of on "
@@ -73,8 +84,8 @@ def chunk_markdown(markdown: str) -> list[Chunk]:
 
 
 class Retriever(Protocol):
-    def search(self, query: str, k: int = 3) -> list[Chunk]: ...
-    def get(self, chunk_id: str) -> Chunk | None: ...
+    def search(self, query: str, k: int = 3) -> list[Chunk] | Awaitable[list[Chunk]]: ...
+    def get(self, chunk_id: str) -> Chunk | None | Awaitable[Chunk | None]: ...
 
 
 class KeywordRetriever:
@@ -104,3 +115,226 @@ class KeywordRetriever:
                 scored.append((score, chunk))
         scored.sort(key=lambda x: -x[0])
         return [c for _, c in scored[:k]]
+
+
+def _embed_text(chunk: Chunk) -> str:
+    return f"{chunk.section}\n\n{chunk.text}"
+
+
+def _chunk_hash(chunk: Chunk) -> str:
+    return hashlib.sha256(_embed_text(chunk).encode("utf-8")).hexdigest()
+
+
+def _vector_literal(vec: list[float]) -> str:
+    if not vec:
+        raise ValueError("Embedding vector must not be empty.")
+    for x in vec:
+        if not math.isfinite(x):
+            raise ValueError("Embedding vector contains non-finite values.")
+    return "[" + ",".join(f"{x:.8f}" for x in vec) + "]"
+
+
+def _row_to_chunk(row: Any) -> Chunk:
+    if isinstance(row, dict):
+        return Chunk(row["id"], row["section"], row["text"])
+    return Chunk(row[0], row[1], row[2])
+
+
+def _row_meta(row: Any) -> tuple[str, str, str]:
+    if isinstance(row, dict):
+        return row["id"], row["content_hash"], row["embed_model"]
+    return row[0], row[1], row[2]
+
+
+class PgVectorRetriever:
+    """Semantic handbook search backed by Postgres pgvector."""
+
+    def __init__(
+        self,
+        pool: Any,
+        chunks: list[Chunk],
+        embedder: Embedder | Callable[[], Embedder | None],
+        *,
+        fallback: KeywordRetriever | None = None,
+        strict: bool = False,
+    ):
+        self.pool = pool
+        self.chunks = chunks
+        self._by_id = {c.id: c for c in chunks}
+        self._embedder_source = embedder
+        self.fallback = fallback
+        self.strict = strict
+        self._vector_type = "vector"
+        self._pgvector_ready = False
+        self._sync_lock = asyncio.Lock()
+        self._synced_key: tuple[str, str] | None = None
+        self._handbook_hash = hashlib.sha256(
+            "|".join(f"{c.id}:{_chunk_hash(c)}" for c in chunks).encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def from_file(
+        cls,
+        pool: Any,
+        path: Path,
+        embedder: Embedder | Callable[[], Embedder | None],
+        *,
+        fallback: KeywordRetriever | None = None,
+        strict: bool = False,
+    ) -> "PgVectorRetriever":
+        chunks = chunk_markdown(path.read_text(encoding="utf-8"))
+        if fallback is None and not strict:
+            fallback = KeywordRetriever(chunks)
+        return cls(pool, chunks, embedder, fallback=fallback, strict=strict)
+
+    def _current_embedder(self) -> Embedder | None:
+        if callable(self._embedder_source):
+            return self._embedder_source()
+        return self._embedder_source
+
+    async def _resolve_vector_type(self, conn: Any) -> str | None:
+        for candidate in ("vector", "public.vector"):
+            cur = await conn.execute("SELECT to_regtype(%s) AS t", (candidate,))
+            row = await cur.fetchone()
+            val = row["t"] if isinstance(row, dict) else (row[0] if row else None)
+            if val is not None:
+                return candidate
+        return None
+
+    async def setup(self) -> None:
+        """Ensure the pgvector extension and chunks table exist, then sync embeddings if ready."""
+        try:
+            async with self.pool.connection() as conn:
+                vtype = await self._resolve_vector_type(conn)
+                if vtype is None:
+                    await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                    vtype = await self._resolve_vector_type(conn)
+                if vtype is None:
+                    raise RuntimeError("pgvector type 'vector' is not available after CREATE EXTENSION.")
+                self._vector_type = vtype
+                await conn.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS hr_handbook_chunks (
+                        id           text PRIMARY KEY,
+                        section      text NOT NULL,
+                        text         text NOT NULL,
+                        content_hash text NOT NULL,
+                        embed_model  text NOT NULL,
+                        embedding    {self._vector_type} NOT NULL,
+                        updated_at   timestamptz NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+            self._pgvector_ready = True
+        except Exception as e:
+            self._pgvector_ready = False
+            if self.strict:
+                raise RuntimeError(f"Could not set up pgvector handbook table: {e}") from e
+            log.warning("pgvector setup unavailable (%s); falling back to keyword handbook search", e)
+            return
+
+        embedder = self._current_embedder()
+        if embedder is None:
+            if self.strict:
+                raise RuntimeError(
+                    "RAG_MODE=pgvector requires an embedding provider "
+                    "(configure OpenAI, Gemini, Mistral, OpenRouter, or Ollama)."
+                )
+            log.info("No embedding provider configured yet; using keyword fallback until one is added")
+            return
+        try:
+            await self.sync(embedder)
+        except Exception as e:
+            if self.strict:
+                raise
+            log.warning("Initial pgvector handbook sync failed (%s); will retry or fall back", e)
+
+    async def sync(self, embedder: Embedder) -> int:
+        """Index new or changed handbook sections; returns the number of chunks embedded."""
+        async with self._sync_lock:
+            target_hashes = {c.id: _chunk_hash(c) for c in self.chunks}
+            async with self.pool.connection() as conn:
+                cur = await conn.execute("SELECT id, content_hash, embed_model FROM hr_handbook_chunks")
+                rows = await cur.fetchall()
+                existing = {cid: (chash, model) for cid, chash, model in (_row_meta(r) for r in rows)}
+
+                stale_ids = [cid for cid in existing if cid not in target_hashes]
+                if stale_ids:
+                    await conn.execute("DELETE FROM hr_handbook_chunks WHERE id = ANY(%s)", (stale_ids,))
+
+                dirty = [
+                    c for c in self.chunks
+                    if existing.get(c.id) != (target_hashes[c.id], embedder.model_id)
+                ]
+                if dirty:
+                    vectors = await embedder.embed([_embed_text(c) for c in dirty])
+                    if len(vectors) != len(dirty):
+                        raise RuntimeError(f"Expected {len(dirty)} embeddings, got {len(vectors)}.")
+                    sql = (
+                        f"INSERT INTO hr_handbook_chunks (id, section, text, content_hash, embed_model, embedding) "
+                        f"VALUES (%s, %s, %s, %s, %s, %s::{self._vector_type}) "
+                        f"ON CONFLICT (id) DO UPDATE SET "
+                        f"section = EXCLUDED.section, text = EXCLUDED.text, "
+                        f"content_hash = EXCLUDED.content_hash, embed_model = EXCLUDED.embed_model, "
+                        f"embedding = EXCLUDED.embedding, updated_at = now()"
+                    )
+                    for chunk, vec in zip(dirty, vectors):
+                        await conn.execute(
+                            sql,
+                            (
+                                chunk.id,
+                                chunk.section,
+                                chunk.text,
+                                target_hashes[chunk.id],
+                                embedder.model_id,
+                                _vector_literal(vec),
+                            ),
+                        )
+            self._synced_key = (embedder.model_id, self._handbook_hash)
+            return len(dirty)
+
+    async def search(self, query: str, k: int = 3) -> list[Chunk]:
+        if not query.strip() or k <= 0:
+            return []
+        if not self._pgvector_ready:
+            if self.fallback is not None and not self.strict:
+                return self.fallback.search(query, k)
+            raise RuntimeError("pgvector retriever is not initialized.")
+
+        embedder = self._current_embedder()
+        if embedder is None:
+            if self.fallback is not None and not self.strict:
+                return self.fallback.search(query, k)
+            raise RuntimeError("No embedding provider configured for pgvector search.")
+
+        try:
+            if self._synced_key != (embedder.model_id, self._handbook_hash):
+                await self.sync(embedder)
+            query_vec = (await embedder.embed([query]))[0]
+            sql = (
+                f"SELECT id, section, text FROM hr_handbook_chunks "
+                f"WHERE embed_model = %s "
+                f"ORDER BY embedding <=> %s::{self._vector_type} "
+                f"LIMIT %s"
+            )
+            async with self.pool.connection() as conn:
+                cur = await conn.execute(sql, (embedder.model_id, _vector_literal(query_vec), k))
+                rows = await cur.fetchall()
+            return [_row_to_chunk(r) for r in rows]
+        except Exception as e:
+            if self.fallback is not None and not self.strict:
+                log.warning("pgvector search failed (%s); falling back to keyword search", e)
+                return self.fallback.search(query, k)
+            raise
+
+    async def get(self, chunk_id: str) -> Chunk | None:
+        if self._pgvector_ready:
+            async with self.pool.connection() as conn:
+                cur = await conn.execute(
+                    "SELECT id, section, text FROM hr_handbook_chunks WHERE id = %s",
+                    (chunk_id,),
+                )
+                row = await cur.fetchone()
+            if row is not None:
+                return _row_to_chunk(row)
+        return self._by_id.get(chunk_id)
