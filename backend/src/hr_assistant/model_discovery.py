@@ -150,14 +150,15 @@ async def fetch_provider_models(
 
 
 async def _drop_restricted_gemini(
-    client: httpx.AsyncClient, api_key: str, entries: list[ModelEntry], probe_count: int = 8
+    client: httpx.AsyncClient, api_key: str, entries: list[ModelEntry], probe_count: int = 10
 ) -> list[ModelEntry]:
-    """Probe the top candidates so deprecated/new-user-blocked models aren't picked as default."""
+    """Probe the top candidates so deprecated (403/404) models are dropped and working (200)
+    models sort ahead of quota-exhausted/busy (429/503) ones when picking the default."""
     head = entries[:probe_count]
     if not head:
         return entries
 
-    async def allowed(entry: ModelEntry) -> bool:
+    async def status_of(entry: ModelEntry) -> int:
         try:
             resp = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{entry.model}:generateContent",
@@ -167,21 +168,22 @@ async def _drop_restricted_gemini(
                     "generationConfig": {"maxOutputTokens": 1},
                 },
             )
-            return resp.status_code not in (403, 404)
+            return resp.status_code
         except Exception:
-            return True
+            return 200
 
-    checks = await asyncio.gather(*(allowed(e) for e in head))
-    kept_head = [e for e, ok in zip(head, checks) if ok]
-    return kept_head + entries[probe_count:] or entries
+    statuses = await asyncio.gather(*(status_of(e) for e in head))
+    working = [e for e, st in zip(head, statuses) if st == 200]
+    other = [e for e, st in zip(head, statuses) if st not in (200, 403, 404)]
+    return (working + other + entries[probe_count:]) or entries
 
 
 def _gemini_rank(model_id: str) -> tuple:
     m = re.search(r"gemini-(\d+(?:\.\d+)?)", model_id)
     ver = -float(m.group(1)) if m else 0.0
-    is_lite_or_flash = 0 if "flash" in model_id else (1 if "pro" in model_id else 2)
+    is_non_flash = 0 if "flash" in model_id else (1 if "pro" in model_id else 2)
     is_exp = 1 if ("exp" in model_id or "preview" in model_id or "latest" in model_id) else 0
-    return (ver, is_exp, is_lite_or_flash, model_id)
+    return (is_exp, is_non_flash, ver, model_id)
 
 
 def _pick_default(models: list[dict[str, Any]], current_default: str, store: SettingsStore) -> str:
