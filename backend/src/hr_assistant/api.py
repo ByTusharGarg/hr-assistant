@@ -50,7 +50,8 @@ from .embeddings import resolve_embedder
 from .handbook import KeywordRetriever, PgVectorRetriever, Retriever
 from .llm import ModelRouter
 from .mcp_thread import ThreadedClient, needs_own_loop
-from .models import SettingsError, SettingsStore, default_settings
+from .model_discovery import Fetcher, fetch_provider_models, sync_available_models
+from .models import PROVIDERS, SettingsError, SettingsStore, default_settings
 from .storage import MemoryStorage, PostgresStorage, Storage, thread_title
 from .tools import ToolBox
 
@@ -123,14 +124,16 @@ def mcp_transport(settings: Settings):
 
 def create_app(settings: Settings | None = None, *, storage: Storage | None = None,
                horilla=None, toolbox: ToolBox | None = None, model: ModelFn | None = None,
-               store: SettingsStore | None = None) -> FastAPI:
-    """Tests pass fakes for `horilla` (login), `toolbox` (MCP) and `model`."""
+               store: SettingsStore | None = None,
+               model_fetcher: Fetcher | None = None) -> FastAPI:
+    """Tests pass fakes for `horilla` (login), `toolbox` (MCP), `model`, and `model_fetcher`."""
     settings = settings or Settings.from_env()
     storage = storage or make_storage(settings)
     horilla = horilla or HorillaAuth(settings.horilla_url)
     sessions = SessionManager(storage, horilla, admin_users=settings.admin_users,
                               idle_timeout=settings.session_idle_minutes * 60,
                               max_sessions=settings.max_sessions)
+    fetcher: Fetcher | None = model_fetcher or (fetch_provider_models if model is None else None)
     state: dict = {}
 
     @asynccontextmanager
@@ -140,6 +143,11 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
             stack.push_async_callback(storage.close)
             settings_store = store or SettingsStore(
                 storage, default_settings(settings.model, settings.effort))
+            if fetcher is not None:
+                try:
+                    await sync_available_models(settings_store, fetcher=fetcher)
+                except Exception as e:
+                    log.warning("Initial model discovery skipped (%s)", e)
             tools = toolbox
             if tools is None:
                 transport = mcp_transport(settings)
@@ -217,10 +225,40 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
     @app.put("/api/settings")
     async def put_settings(payload: dict = Body(...), _: Session = Depends(admin)):
         s = state["store"]
+        before_cfg = {k: s.provider_config(k) for k in PROVIDERS}
+        before_ok = {k: s.is_configured(k) for k in PROVIDERS}
         try:
-            return await asyncio.to_thread(s.update, payload)
+            saved = await asyncio.to_thread(s.update, payload)
         except SettingsError as e:
             raise HTTPException(status_code=422, detail=str(e)) from None
+        if fetcher is not None:
+            changed = {
+                k for k in PROVIDERS
+                if s.is_configured(k)
+                and (k != "ollama" or bool(s.provider_config("ollama").get("base_url")))
+                and (
+                    s.provider_config(k) != before_cfg[k]
+                    or not any(m.provider == k for m in s.models())
+                )
+            }
+            removed = {k for k in PROVIDERS if before_ok[k] and not s.is_configured(k)}
+            if changed or removed:
+                saved, _ = await sync_available_models(
+                    s,
+                    providers=changed,
+                    removed_providers=removed,
+                    fetcher=fetcher,
+                )
+        return saved
+
+    @app.post("/api/settings/sync")
+    async def sync_settings_models(_: Session = Depends(admin)):
+        s = state["store"]
+        await asyncio.to_thread(s.reload, True)
+        data, warnings = await sync_available_models(
+            s, fetcher=fetcher or fetch_provider_models
+        )
+        return {**data, "warnings": warnings}
 
     @app.post("/api/chat")
     async def chat(req: ChatRequest, session: Session = Depends(current)):

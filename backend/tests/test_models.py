@@ -5,14 +5,20 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace as NS
 
+import httpx
 import pytest
 
 from hr_assistant.agent import Agent
+from hr_assistant.api import create_app
 from hr_assistant.config import BACKEND_DIR, Settings
 from hr_assistant.handbook import KeywordRetriever
 from hr_assistant.llm import ModelError, ModelRouter, to_anthropic_turn, to_openai_messages
-from hr_assistant.models import SettingsError, SettingsStore
+from hr_assistant.model_discovery import fetch_provider_models, sync_available_models
+from hr_assistant.models import ModelEntry, SettingsError, SettingsStore
+from hr_assistant.storage import MemoryStorage
 from hr_assistant.tools import ToolBox
+
+from test_agent import FakeMCP
 
 pytestmark = pytest.mark.anyio
 
@@ -245,3 +251,105 @@ def test_local_models_get_a_long_timeout():
     assert _make_aisuite_client("ollama", {"base_url": "http://127.0.0.1:11434"}).provider_configs == {
         "ollama": {"base_url": "http://127.0.0.1:11434", "timeout": LOCAL_TIMEOUT}}
     assert "timeout" not in _make_aisuite_client("openai", {"api_key": "sk-x"}).provider_configs["openai"]
+
+
+# ---- live model discovery ---------------------------------------------------------
+
+
+async def test_fetch_provider_models_filters_and_ranks():
+    def gemini_handler(req):
+        assert req.headers["x-goog-api-key"] == "gem-k"
+        return httpx.Response(200, json={"models": [
+            {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash Lite", "supportedGenerationMethods": ["generateContent"]},
+        ]})
+
+    gem = await fetch_provider_models("gemini", {"api_key": "gem-k"}, transport=httpx.MockTransport(gemini_handler))
+    assert [m.model for m in gem] == ["gemini-3.5-flash-lite", "gemini-2.5-pro"]
+    assert gem[0].label == "Gemini 3.5 Flash Lite"
+
+    def anthropic_handler(req):
+        assert req.headers["x-api-key"] == "ant-k"
+        return httpx.Response(200, json={"data": [{"id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6"}]})
+
+    ant = await fetch_provider_models("anthropic", {"api_key": "ant-k"}, transport=httpx.MockTransport(anthropic_handler))
+    assert [(m.model, m.effort) for m in ant] == [("claude-sonnet-4-6", "medium")]
+
+    def openai_handler(req):
+        return httpx.Response(200, json={"data": [
+            {"id": "text-embedding-3-small"}, {"id": "whisper-1"}, {"id": "gpt-5"},
+        ]})
+
+    oai = await fetch_provider_models("openai", {"api_key": "oai-k"}, transport=httpx.MockTransport(openai_handler))
+    assert [m.model for m in oai] == ["gpt-5"]
+
+    def ollama_handler(req):
+        return httpx.Response(200, json={"models": [{"name": "nomic-embed-text"}, {"name": "qwen3.5:4b"}]})
+
+    oll = await fetch_provider_models("ollama", {}, transport=httpx.MockTransport(ollama_handler))
+    assert [m.model for m in oll] == ["qwen3.5:4b"]
+
+
+async def test_sync_available_models_auto_updates_default_and_handles_errors(store):
+    store.update({
+        "providers": {"gemini": {"api_key": "gem-k"}},
+        "models": store.public()["models"],
+        "default_model": "claude-opus-5-5",
+    })
+
+    async def fake_fetch(provider, cfg):
+        if provider == "gemini":
+            return [ModelEntry("gemini-gemini-3-5-flash-lite", "Gemini 3.5 Flash Lite", "gemini", "gemini-3.5-flash-lite")]
+        return []
+
+    pub, warns = await sync_available_models(store, fetcher=fake_fetch)
+    assert warns == []
+    assert [m["model"] for m in pub["models"]] == ["gemini-3.5-flash-lite"]
+    assert pub["default_model"] == "gemini-gemini-3-5-flash-lite"
+
+    async def failing_fetch(provider, cfg):
+        raise httpx.ConnectError("offline")
+
+    pub2, warns2 = await sync_available_models(store, fetcher=failing_fetch)
+    assert len(warns2) == 1 and "Google Gemini" in warns2[0]
+    assert [m["model"] for m in pub2["models"]] == ["gemini-3.5-flash-lite"]
+
+
+async def test_put_settings_and_sync_endpoint_update_models(tmp_path):
+    from test_auth import FakeHorilla, make_toolbox
+
+    calls = []
+
+    async def fake_fetch(provider, cfg):
+        calls.append(provider)
+        if provider == "gemini":
+            return [ModelEntry("gemini-gemini-3-5-flash-lite", "Gemini 3.5 Flash Lite", "gemini", "gemini-3.5-flash-lite")]
+        return []
+
+    app = create_app(
+        Settings(),
+        storage=MemoryStorage(),
+        horilla=FakeHorilla(),
+        toolbox=await make_toolbox(FakeMCP()),
+        model=lambda *a, **kw: None,
+        store=SettingsStore(tmp_path / "settings.json"),
+        model_fetcher=fake_fetch,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+            admin = {"Authorization": "Bearer " + (await client.post("/api/auth/login", json={"username": "admin", "password": "Horilla@Demo1"})).json()["token"]}
+            emma = {"Authorization": "Bearer " + (await client.post("/api/auth/login", json={"username": "emma.lee", "password": "Horilla@Demo1"})).json()["token"]}
+            saved = (await client.put("/api/settings", headers=admin, json={
+                "providers": {"gemini": {"api_key": "gem-real-key"}},
+                "models": [{"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "provider": "anthropic", "model": "claude-opus-5-5"}],
+                "default_model": "claude-opus-5-5",
+            })).json()
+            assert calls == ["gemini"]
+            assert [m["model"] for m in saved["models"]] == ["gemini-3.5-flash-lite"]
+            assert saved["default_model"] == "gemini-gemini-3-5-flash-lite"
+
+            assert (await client.post("/api/settings/sync", headers=emma)).status_code == 403
+            synced = (await client.post("/api/settings/sync", headers=admin)).json()
+            assert synced["warnings"] == [] and [m["model"] for m in synced["models"]] == ["gemini-3.5-flash-lite"]

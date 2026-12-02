@@ -120,3 +120,10 @@ export async function saveSettings(update: SettingsUpdate): Promise<SettingsData
   if (!res.ok) throw new Error(await detail(res, "Could not save settings"));
   return res.json();
 }
+
+/** Query configured providers for available chat models and update saved models. */
+export async function syncSettingsModels(): Promise<SettingsData & { warnings?: string[] }> {
+  const res = await call("/api/settings/sync", { method: "POST" });
+  if (!res.ok) throw new Error(await detail(res, "Could not sync models"));
+  return res.json();
+}

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { getSettings, me, saveSettings } from "@/lib/api";
+import { getSettings, me, saveSettings, syncSettingsModels } from "@/lib/api";
 import { getToken, UnauthorizedError } from "@/lib/auth";
 import { MODEL_EXAMPLES, slugify, type ProviderInfo, type SettingsData } from "@/lib/settings";
 
@@ -62,6 +62,7 @@ export function SettingsForm() {
   const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
   const [defaultKey, setDefaultKey] = useState<string>("");
   const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   function load(d: SettingsData) {
@@ -171,6 +172,29 @@ export function SettingsForm() {
     }
   }
 
+  async function sync() {
+    setSyncing(true);
+    setMessage(null);
+    try {
+      const synced = await syncSettingsModels();
+      load(synced);
+      const warns = synced.warnings?.filter(Boolean) ?? [];
+      if (warns.length > 0) {
+        setMessage({ ok: false, text: warns.join(" ") });
+      } else {
+        setMessage({ ok: true, text: `Synced ${synced.models.length} model(s) from your configured API keys.` });
+      }
+    } catch (e) {
+      if (e instanceof UnauthorizedError) {
+        router.replace("/login");
+        return;
+      }
+      setMessage({ ok: false, text: (e as Error).message });
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   return (
     <Shell>
       <section aria-labelledby="providers" className="flex flex-col gap-3">
@@ -244,8 +268,8 @@ export function SettingsForm() {
             Models
           </h2>
           <p className="text-sm text-ink-soft">
-            These appear in the chat&apos;s model picker. Each message can use a different one; the default is
-            preselected.
+            These appear in the chat&apos;s model picker. Saving an API key auto-fetches available models from that
+            provider; you can also sync or customize them below.
           </p>
         </div>
         <ul className="flex flex-col gap-3">
@@ -326,22 +350,32 @@ export function SettingsForm() {
             );
           })}
         </ul>
-        <button
-          type="button"
-          onClick={() =>
-            setRows((rs) => [...rs, { key: newKey(), id: "", label: "", provider: "openai", model: "", effort: null }])
-          }
-          className="self-start rounded-lg px-3 py-1.5 text-sm ring-1 ring-rule hover:bg-sheet"
-        >
-          Add model
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setRows((rs) => [...rs, { key: newKey(), id: "", label: "", provider: "openai", model: "", effort: null }])
+            }
+            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-rule hover:bg-sheet"
+          >
+            Add model
+          </button>
+          <button
+            type="button"
+            onClick={sync}
+            disabled={syncing || saving}
+            className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-rule hover:bg-sheet disabled:opacity-40"
+          >
+            {syncing ? "Syncing models…" : "Sync models from API keys"}
+          </button>
+        </div>
       </section>
 
       <div className="sticky bottom-0 flex items-center gap-3 border-t border-rule bg-paper py-3">
         <button
           type="button"
           onClick={save}
-          disabled={saving}
+          disabled={saving || syncing}
           className="rounded-lg bg-carbon px-4 py-2 text-sm font-medium text-white hover:bg-carbon-deep disabled:opacity-40"
         >
           {saving ? "Saving…" : "Save settings"}

@@ -38,7 +38,7 @@ export type SettingsUpdate = {
 export const MODEL_EXAMPLES: Record<string, string> = {
   anthropic: "claude-sonnet-5-5",
   openai: "gpt-5",
-  gemini: "gemini-2.5-pro",
+  gemini: "gemini-3.5-flash-lite",
   groq: "llama-3.3-70b-versatile",
   mistral: "mistral-large-latest",
   deepseek: "deepseek-chat",
