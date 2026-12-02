@@ -26,7 +26,7 @@ from .storage import SessionRecord, Storage, Tokens, hash_token
 
 log = logging.getLogger(__name__)
 
-REFRESH_MARGIN = 120  # renew the Horilla access token when it has less than this many seconds left
+REFRESH_MARGIN = 300  # renew the Horilla access token when it has less than this many seconds left
 TOUCH_EVERY = 60  # write last_seen at most once a minute per session
 
 
@@ -103,8 +103,12 @@ class HorillaAuth:
                 resp = await c.post("refresh/", json={"refresh": refresh_token})
         except httpx.HTTPError:
             raise AuthError(f"Could not reach Horilla at {self.base_url}.", 503) from None
+        if resp.status_code in (400, 401, 403):
+            raise AuthError("Your Horilla session has ended. Sign in again.", 401)
+        if resp.status_code == 429:
+            raise AuthError("Too many session refresh attempts. Try again in a moment.", 429)
         if resp.status_code != 200:
-            raise AuthError("Your Horilla session has ended. Sign in again.")
+            raise AuthError(f"Horilla session refresh failed ({resp.status_code}).", 502)
         data = resp.json()
         return data["access"], data.get("refresh", refresh_token)
 
@@ -170,11 +174,13 @@ class SessionManager:
             await self.storage.touch_session(token_hash, now)
         return Session(token_hash=token_hash, user=User(**record.user))
 
-    async def horilla_user(self, session: Session) -> dict[str, Any] | None:
+    async def horilla_user(self, session: Session, *, stale_token: str | None = None) -> dict[str, Any] | None:
         """The user's Horilla credentials for tool calls, renewing the access token first if
-        it's about to expire. None if the session has ended."""
+        it's about to expire (or matches `stale_token`). None if the session has ended."""
 
         def stale(t: Tokens) -> bool:
+            if stale_token is not None and t.access == stale_token:
+                return True
             exp = token_expiry(t.access)
             return exp is not None and exp - time.time() < REFRESH_MARGIN
 
@@ -186,9 +192,13 @@ class SessionManager:
 
         try:
             tokens = await self.storage.fresh_tokens(session.token_hash, stale, refresh)
-        except AuthError:
-            await self.storage.delete_session(session.token_hash)
-            return None
+        except AuthError as e:
+            # Only permanent token/credential rejection ends the local session;
+            # transient Horilla outages or rate limits preserve it.
+            if e.status in (400, 401):
+                await self.storage.delete_session(session.token_hash)
+                return None
+            raise
         if tokens is None:
             return None
         return {"token": tokens.access, "employee": tokens.employee}

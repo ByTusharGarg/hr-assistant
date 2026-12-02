@@ -347,8 +347,64 @@ async def test_horilla_refresh_returns_rotated_tokens():
     assert await auth.refresh("R1") == ("A2", "R2")
     assert json.loads(seen[0].content) == {"refresh": "R1"}
     auth, _ = horilla_responding(401)
-    with pytest.raises(AuthError, match="Sign in again"):
+    with pytest.raises(AuthError, match="Sign in again") as exc:
         await auth.refresh("R1")
+    assert exc.value.status == 401
+    for status in (429, 502, 503):
+        auth, _ = horilla_responding(status)
+        with pytest.raises(AuthError) as exc:
+            await auth.refresh("R1")
+        assert exc.value.status == (429 if status == 429 else 502)
+
+
+async def test_transient_refresh_failure_preserves_session(memory, store):
+    class FlakyHorilla(FakeHorilla):
+        async def refresh(self, refresh_token):
+            self.refreshes.append(refresh_token)
+            raise AuthError("Could not reach Horilla.", 503)
+
+    horilla = FlakyHorilla(access_ttl=30)
+    async with Harness(memory, store, [text("ok")], horilla=horilla) as h:
+        emma = await h.sign_in("emma.lee")
+        r = await h.client.post("/api/chat", json={"message": "hi"}, headers=emma)
+        assert r.status_code == 503
+        # Transient Horilla downtime must NOT sign the user out of HR Assistant.
+        assert (await h.client.get("/api/auth/me", headers=emma)).status_code == 200
+
+
+async def test_tool_401_refreshes_horilla_token_and_retries_once(memory, store):
+    class ExpiringMCP(FakeMCP):
+        def __init__(self):
+            super().__init__()
+            self.rejected_first = False
+
+        async def call_tool(self, name, arguments=None, *, meta=None):
+            self.metas.append(meta or {})
+            self.calls.append((name, arguments))
+            if not self.rejected_first:
+                self.rejected_first = True
+                return type("R", (), {
+                    "content": [type("B", (), {"text": "Error executing tool get_my_leave_balance: The Horilla session has expired. Sign in again."})()],
+                    "is_error": True,
+                })()
+            return type("R", (), {
+                "content": [type("B", (), {"text": '{"balance": 12}'})()],
+                "is_error": False,
+            })()
+
+    horilla = FakeHorilla(access_ttl=3600)
+    mcp = ExpiringMCP()
+    turns = ([tool_use("b1", "get_my_leave_balance", {})], [text("You have 12 days.")])
+    async with Harness(memory, store, *turns, horilla=horilla, mcp=mcp) as h:
+        emma = await h.sign_in("emma.lee")
+        r = await h.client.post("/api/chat", json={"message": "balance?"}, headers=emma)
+        assert r.status_code == 200
+        assert "12 days" in r.text
+    assert horilla.refreshes == ["r-emma.lee-0"]
+    assert len(mcp.calls) == 2
+    sub1 = json.loads(base64.urlsafe_b64decode(mcp.metas[0][DELEGATED_TOKEN].split(".")[1] + "=="))["sub"]
+    sub2 = json.loads(base64.urlsafe_b64decode(mcp.metas[1][DELEGATED_TOKEN].split(".")[1] + "=="))["sub"]
+    assert sub1 == "emma.lee" and sub2 == "emma.lee#1"
 
 
 # ---- several API servers sharing Postgres ------------------------------------------------

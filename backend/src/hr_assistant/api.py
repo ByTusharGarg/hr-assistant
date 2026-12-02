@@ -189,11 +189,18 @@ def create_app(settings: Settings | None = None, *, storage: Storage | None = No
         return s
 
     async def horilla_user(session: Session) -> dict:
-        user = await sessions.horilla_user(session)
+        try:
+            user = await sessions.horilla_user(session)
+        except AuthError as e:
+            raise HTTPException(e.status, str(e)) from None
         if user is None:
             raise HTTPException(401, "Your Horilla session has ended. Sign in again.",
                                 headers={"WWW-Authenticate": "Bearer"})
-        return user
+
+        async def refresh_on_401(stale_token: str) -> dict[str, Any] | None:
+            return await sessions.horilla_user(session, stale_token=stale_token)
+
+        return {**user, "refresh": refresh_on_401}
 
     @app.get("/api/health")
     async def health():

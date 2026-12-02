@@ -102,14 +102,44 @@ class ToolBox:
                 [{"id": c.id, "section": c.section, "text": c.text} for c in hits], indent=1))
         if name not in self.names:
             return ToolOutcome(f"Unknown tool {name!r}.", True)
-        meta = None
-        if user and user.get("token"):
-            meta = {DELEGATED_TOKEN: user["token"]}
-            if user.get("employee"):
-                meta[DELEGATED_EMPLOYEE] = user["employee"]
-        try:
-            result = await self.mcp.call_tool(name, args, meta=meta)
-        except Exception as e:  # transport failure, server crash
-            return ToolOutcome(f"Could not reach the HR system: {e}", True)
-        text = "\n".join(getattr(b, "text", "") for b in result.content) or "(no content)"
-        return ToolOutcome(text, bool(result.is_error))
+        def build_meta(creds: dict | None) -> dict[str, Any] | None:
+            if not (creds and creds.get("token")):
+                return None
+            m: dict[str, Any] = {DELEGATED_TOKEN: creds["token"]}
+            if creds.get("employee"):
+                m[DELEGATED_EMPLOYEE] = creds["employee"]
+            return m
+
+        async def call_mcp(creds: dict | None) -> tuple[str, bool] | ToolOutcome:
+            try:
+                res = await self.mcp.call_tool(name, args, meta=build_meta(creds))
+            except Exception as e:  # transport failure, server crash
+                return ToolOutcome(f"Could not reach the HR system: {e}", True)
+            body = "\n".join(getattr(b, "text", "") for b in res.content) or "(no content)"
+            return body, bool(res.is_error)
+
+        first = await call_mcp(user)
+        if isinstance(first, ToolOutcome):
+            return first
+        text, is_error = first
+        if is_error and user and user.get("token") and callable(user.get("refresh")) and _is_horilla_auth_error(text):
+            old_token = user["token"]
+            try:
+                refreshed = await user["refresh"](old_token)
+            except Exception as e:
+                return ToolOutcome(str(e), True)
+            if refreshed is None:
+                return ToolOutcome("Your Horilla session has ended. Sign in again.", True)
+            if refreshed.get("token") and refreshed["token"] != old_token:
+                user["token"] = refreshed["token"]
+                if refreshed.get("employee"):
+                    user["employee"] = refreshed["employee"]
+                retry = await call_mcp(user)
+                if isinstance(retry, ToolOutcome):
+                    return retry
+                text, is_error = retry
+        return ToolOutcome(text, is_error)
+
+
+def _is_horilla_auth_error(text: str) -> bool:
+    return "The Horilla session has expired" in text or "Horilla returned 401" in text
