@@ -323,7 +323,7 @@ async def test_pgvector_against_real_postgres():
     )
     await pool.open(wait=True, timeout=15)
     try:
-        r = PgVectorRetriever.from_file(pool, BACKEND_DIR / "data" / "handbook.md", FakeEmbedder())
+        r = PgVectorRetriever.from_file(pool, BACKEND_DIR / "data" / "handbook.md", FakeEmbedder(), strict=True)
         await r.setup()
         hits = await r.search("carry forward unused leave", k=2)
         assert hits[0].id == "leave-carry-forward"

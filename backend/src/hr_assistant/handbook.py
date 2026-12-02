@@ -165,6 +165,7 @@ class PgVectorRetriever:
         self.fallback = fallback
         self.strict = strict
         self._vector_type = "vector"
+        self._distance_op = "<=>"
         self._pgvector_ready = False
         self._sync_lock = asyncio.Lock()
         self._synced_key: tuple[str, str] | None = None
@@ -212,6 +213,7 @@ class PgVectorRetriever:
                 if vtype is None:
                     raise RuntimeError("pgvector type 'vector' is not available after CREATE EXTENSION.")
                 self._vector_type = vtype
+                self._distance_op = "OPERATOR(public.<=>)" if vtype == "public.vector" else "<=>"
                 await conn.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS hr_handbook_chunks (
@@ -314,7 +316,7 @@ class PgVectorRetriever:
             sql = (
                 f"SELECT id, section, text FROM hr_handbook_chunks "
                 f"WHERE embed_model = %s "
-                f"ORDER BY embedding <=> %s::{self._vector_type} "
+                f"ORDER BY embedding {self._distance_op} %s::{self._vector_type} "
                 f"LIMIT %s"
             )
             async with self.pool.connection() as conn:
