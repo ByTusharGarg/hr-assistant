@@ -11,7 +11,24 @@ People sign in with their Horilla account, and the assistant acts with that pers
 
 There's a web app (Next.js) and a mobile app (React Native with Expo) with the same features and look; both talk to the same API and share their chat logic.
 
-**Status:** the backend (login with per-user sessions, agent, MCP tools, handbook search, approval step, streaming API, per-message model routing, horizontal scaling), the web app and the mobile app are done, with offline tests. Evals and deployment are next; see [Roadmap](#roadmap).
+**Live test app:** [hr-assistant-olive.vercel.app](https://hr-assistant-olive.vercel.app) · **Horilla HRMS UI:** [hrms.130-210-17-20.sslip.io](https://hrms.130-210-17-20.sslip.io)
+
+**Status:** deployed and running (Vercel frontend + Oracle Cloud VM with Horilla HRMS, `horilla-mcp`, FastAPI backend, PostgreSQL + pgvector RAG, and Caddy HTTPS). Evals and tracing are next; see [Roadmap](#roadmap).
+
+## Try it live
+
+- **HR Assistant:** [hr-assistant-olive.vercel.app](https://hr-assistant-olive.vercel.app)
+- **Horilla HRMS UI** *(verify leave requests, approvals, and attendance directly)*: [hrms.130-210-17-20.sslip.io](https://hrms.130-210-17-20.sslip.io)
+
+Sign in with the hosted Horilla demo accounts (all share password `Horilla@Demo1`):
+
+| Role | Username | What you can try |
+|---|---|---|
+| Employee | `emma.lee@horilla.com` | Check leave balance, apply for leave, clock in/out |
+| Reporting manager | `christopher.miller@horilla.com` | Review and approve/reject Emma's leave requests |
+| HR manager | `michael.brown@horilla.com` | View company leave requests and the holiday list |
+
+Try the cross-user flow: sign in as `emma.lee@horilla.com`, submit a leave application and confirm the slip, sign out, then sign in as `christopher.miller@horilla.com` to approve it — and open [hrms.130-210-17-20.sslip.io](https://hrms.130-210-17-20.sslip.io) to see the updated record in Horilla.
 
 ## The interface
 
@@ -244,7 +261,8 @@ $env:TEST_DATABASE_URL = "postgresql://user:password@localhost:5432/dbname"
 - [x] Mobile app (React Native, Expo) sharing the web app's chat logic
 - [x] pgvector retriever with embeddings in place of keyword search
 - [ ] Evals: groundedness of policy answers and correct tool choice; Langfuse tracing
-- [ ] Deploy (Railway or a VM with Horilla demo data) and a demo GIF
+- [x] Live deployment: Next.js on Vercel + Horilla, horilla-mcp, backend, Postgres/pgvector and Caddy HTTPS on Oracle Cloud VM ([deploy guide](deploy/DEPLOY.md))
+- [ ] Demo GIF
 
 ## Project layout
 
